@@ -319,7 +319,10 @@ class KafkaAdminServiceTest {
     void resetOffsetsRejectsProtectedAndNonAllowlistedGroups(String groupId) {
         var request = new ConsumerGroupOffsetResetRequest(
                 "productions.events", List.of(0), ConsumerGroupOffsetResetRequest.ResetStrategy.EARLIEST, null, true, false);
-        assertThrows(AccessDeniedException.class, () -> service.resetConsumerGroupOffsets(groupId, request));
+        AccessDeniedException ex = assertThrows(
+                AccessDeniedException.class, () -> service.resetConsumerGroupOffsets(groupId, request));
+        assertFalse(ex.getMessage().contains("eft-demo-"));
+        assertFalse(ex.getMessage().contains(groupId));
         verifyNoInteractions(adminClient);
     }
 
@@ -408,6 +411,9 @@ class KafkaAdminServiceTest {
                 "missing.topic", List.of(0), ConsumerGroupOffsetResetRequest.ResetStrategy.EARLIEST, null, true, false);
         assertThrows(NoSuchElementException.class,
                 () -> service.resetConsumerGroupOffsets("eft-demo-valid", missingTopicReq));
+
+        mockGroup("eft-demo-dead", ConsumerGroupState.DEAD, Collections.emptyList());
+        assertThrows(NoSuchElementException.class, () -> service.resetConsumerGroupOffsets("eft-demo-dead", request));
     }
 
     @Test
@@ -443,20 +449,22 @@ class KafkaAdminServiceTest {
         assertEquals("APPLIED", response.partitions().get(0).status());
         assertEquals(0L, response.partitions().get(0).verifiedOffset());
         assertEquals("FAILED", response.partitions().get(1).status());
-        assertEquals("Broker IO failure", response.partitions().get(1).error());
+        assertEquals("Error al alterar offset en el broker", response.partitions().get(1).error());
 
         @SuppressWarnings("unchecked")
         KafkaFuture<Map<String, ConsumerGroupDescription>> timeoutFuture = mock(KafkaFuture.class);
         var timeoutDescribe = mock(DescribeConsumerGroupsResult.class);
         try {
-            when(timeoutFuture.get(anyLong(), any())).thenThrow(new TimeoutException("timed out"));
+            when(timeoutFuture.get(anyLong(), any())).thenThrow(new TimeoutException("internal broker host 172.31.20.204:29092"));
         } catch (Exception ignored) {
         }
         when(timeoutDescribe.all()).thenReturn(timeoutFuture);
         when(adminClient.describeConsumerGroups(Collections.singletonList("eft-demo-timeout")))
                 .thenReturn(timeoutDescribe);
 
-        assertThrows(KafkaTimeoutException.class, () -> service.resetConsumerGroupOffsets("eft-demo-timeout", applyRequest));
+        KafkaTimeoutException timeoutEx = assertThrows(
+                KafkaTimeoutException.class, () -> service.resetConsumerGroupOffsets("eft-demo-timeout", applyRequest));
+        assertFalse(timeoutEx.getMessage().contains("172.31"));
     }
 
     private void mockGroup(String groupId, ConsumerGroupState state, List<MemberDescription> members) {
