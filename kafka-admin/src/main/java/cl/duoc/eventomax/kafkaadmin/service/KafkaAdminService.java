@@ -509,11 +509,11 @@ public class KafkaAdminService {
                 .map(p -> new TopicPartition(topic, p))
                 .toList();
 
-        Map<TopicPartition, OffsetAndMetadata> committedBefore = fetchCommittedOffsets(groupId);
-        OffsetBounds bounds = fetchOffsetBounds(topicPartitions);
-        List<PlannedPartitionReset> planned = buildResetPlan(topicPartitions, request, committedBefore, bounds);
-
         if (dryRun) {
+            Map<TopicPartition, OffsetAndMetadata> committedBefore = fetchCommittedOffsets(groupId);
+            OffsetBounds bounds = fetchOffsetBounds(topicPartitions);
+            List<PlannedPartitionReset> planned = buildResetPlan(topicPartitions, request, committedBefore, bounds);
+
             String groupState = groupDesc.state().name();
             int memberCount = groupDesc.members() != null ? groupDesc.members().size() : 0;
             String message = (groupDesc.state() == ConsumerGroupState.EMPTY && memberCount == 0)
@@ -535,15 +535,15 @@ public class KafkaAdminService {
                     "PREVIEW", groupState, message, previewResults);
         }
 
-        // Revalidar estado del grupo y límites justo antes de mutar en el broker
-        ConsumerGroupDescription freshGroupDesc = describeConsumerGroupOrThrow(groupId);
-        int activeMembers = freshGroupDesc.members() != null ? freshGroupDesc.members().size() : 0;
-        if (freshGroupDesc.state() != ConsumerGroupState.EMPTY || activeMembers > 0) {
+        int activeMembers = groupDesc.members() != null ? groupDesc.members().size() : 0;
+        if (groupDesc.state() != ConsumerGroupState.EMPTY || activeMembers > 0) {
             throw new IllegalStateException("No se pueden resetear offsets: el grupo '" + groupId
-                    + "' debe estar EMPTY sin miembros activos (estado actual: " + freshGroupDesc.state().name()
+                    + "' debe estar EMPTY sin miembros activos (estado actual: " + groupDesc.state().name()
                     + ", miembros: " + activeMembers + ")");
         }
 
+        // Leer committedBefore y límites inmediatamente antes de alterar offsets tras validar EMPTY
+        Map<TopicPartition, OffsetAndMetadata> committedBefore = fetchCommittedOffsets(groupId);
         OffsetBounds freshBounds = fetchOffsetBounds(topicPartitions);
         List<PlannedPartitionReset> freshPlan = buildResetPlan(topicPartitions, request, committedBefore, freshBounds);
 
@@ -584,7 +584,7 @@ public class KafkaAdminService {
 
         return new ConsumerGroupOffsetResetResponse(
                 groupId, topic, request.strategy().name(), false, appliedCount > 0,
-                overallStatus, freshGroupDesc.state().name(), message, finalResults);
+                overallStatus, groupDesc.state().name(), message, finalResults);
     }
 
     private boolean isProtectedGroup(String groupId) {
@@ -600,11 +600,12 @@ public class KafkaAdminService {
             throw new IllegalArgumentException("El identificador del grupo de consumidores es obligatorio");
         }
         if (isProtectedGroup(groupId)) {
-            throw new AccessDeniedException("El grupo de consumidores '" + groupId + "' está protegido y no admite reset de offsets");
+            log.warn("Acceso denegado a reset de offsets: grupo protegido '{}'", groupId);
+            throw new AccessDeniedException("Operación no permitida para el grupo de consumidores indicado");
         }
         if (!isResetAllowedGroup(groupId)) {
-            throw new AccessDeniedException("El grupo de consumidores '" + groupId
-                    + "' no cumple con la allowlist configurada para reset (" + resetAllowedGroupPrefixes + ")");
+            log.warn("Acceso denegado a reset de offsets: grupo '{}' fuera de la allowlist {}", groupId, resetAllowedGroupPrefixes);
+            throw new AccessDeniedException("Operación no permitida para el grupo de consumidores indicado");
         }
     }
 
@@ -657,7 +658,7 @@ public class KafkaAdminService {
         try {
             DescribeConsumerGroupsResult result = adminClient.describeConsumerGroups(Collections.singletonList(groupId));
             ConsumerGroupDescription desc = result.all().get(TIMEOUT_SECONDS, TimeUnit.SECONDS).get(groupId);
-            if (desc == null) {
+            if (desc == null || desc.state() == ConsumerGroupState.DEAD) {
                 throw new NoSuchElementException("Grupo de consumidores no encontrado: " + groupId);
             }
             return desc;
@@ -665,12 +666,15 @@ public class KafkaAdminService {
             if (e.getCause() instanceof GroupIdNotFoundException) {
                 throw new NoSuchElementException("Grupo de consumidores no encontrado: " + groupId);
             }
-            throw new KafkaBrokerException("Error al consultar grupo de consumidores " + groupId + ": " + e.getMessage(), e);
+            log.error("Error de broker al consultar grupo de consumidores '{}': {}", groupId, e.getMessage(), e);
+            throw new KafkaBrokerException("Error de comunicación con el clúster Kafka", e);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            throw new KafkaBrokerException("Operación interrumpida al consultar grupo de consumidores", e);
+            log.warn("Operación interrumpida al consultar grupo de consumidores '{}'", groupId);
+            throw new KafkaBrokerException("Error de comunicación con el clúster Kafka", e);
         } catch (TimeoutException e) {
-            throw new KafkaTimeoutException("Timeout al consultar grupo de consumidores en Kafka", e);
+            log.warn("Timeout al consultar grupo de consumidores '{}' en Kafka: {}", groupId, e.getMessage());
+            throw new KafkaTimeoutException("Tiempo de espera agotado al comunicarse con el clúster Kafka", e);
         }
     }
 
@@ -686,12 +690,15 @@ public class KafkaAdminService {
             if (e.getCause() instanceof UnknownTopicOrPartitionException) {
                 throw new NoSuchElementException("Tópico no encontrado: " + topicName);
             }
-            throw new KafkaBrokerException("Error al consultar tópico " + topicName + ": " + e.getMessage(), e);
+            log.error("Error de broker al consultar tópico '{}': {}", topicName, e.getMessage(), e);
+            throw new KafkaBrokerException("Error de comunicación con el clúster Kafka", e);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            throw new KafkaBrokerException("Operación interrumpida al consultar tópico", e);
+            log.warn("Operación interrumpida al consultar tópico '{}'", topicName);
+            throw new KafkaBrokerException("Error de comunicación con el clúster Kafka", e);
         } catch (TimeoutException e) {
-            throw new KafkaTimeoutException("Timeout al consultar tópico en Kafka", e);
+            log.warn("Timeout al consultar tópico '{}' en Kafka: {}", topicName, e.getMessage());
+            throw new KafkaTimeoutException("Tiempo de espera agotado al comunicarse con el clúster Kafka", e);
         }
     }
 
@@ -717,12 +724,15 @@ public class KafkaAdminService {
             if (e.getCause() instanceof GroupIdNotFoundException) {
                 throw new NoSuchElementException("Grupo de consumidores no encontrado: " + groupId);
             }
-            throw new KafkaBrokerException("Error al consultar offsets confirmados de " + groupId + ": " + e.getMessage(), e);
+            log.error("Error de broker al consultar offsets confirmados de '{}': {}", groupId, e.getMessage(), e);
+            throw new KafkaBrokerException("Error de comunicación con el clúster Kafka", e);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            throw new KafkaBrokerException("Operación interrumpida al consultar offsets del grupo", e);
+            log.warn("Operación interrumpida al consultar offsets de '{}'", groupId);
+            throw new KafkaBrokerException("Error de comunicación con el clúster Kafka", e);
         } catch (TimeoutException e) {
-            throw new KafkaTimeoutException("Timeout al consultar offsets del grupo en Kafka", e);
+            log.warn("Timeout al consultar offsets de '{}' en Kafka: {}", groupId, e.getMessage());
+            throw new KafkaTimeoutException("Tiempo de espera agotado al comunicarse con el clúster Kafka", e);
         }
     }
 
@@ -748,11 +758,13 @@ public class KafkaAdminService {
                     .all().get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
 
             if (earliest == null || latest == null) {
-                throw new KafkaBrokerException("El broker no devolvió límites de offsets");
+                log.error("El broker devolvió mapas nulos al consultar límites de offsets para {}", topicPartitions);
+                throw new KafkaBrokerException("Error de comunicación con el clúster Kafka");
             }
             for (TopicPartition tp : topicPartitions) {
                 if (!earliest.containsKey(tp) || !latest.containsKey(tp)) {
-                    throw new KafkaBrokerException("Faltan límites de offset para la partición " + tp);
+                    log.error("Faltan límites de offset para la partición {}", tp);
+                    throw new KafkaBrokerException("Error de comunicación con el clúster Kafka");
                 }
             }
             return new OffsetBounds(earliest, latest);
@@ -760,12 +772,15 @@ public class KafkaAdminService {
             if (e.getCause() instanceof UnknownTopicOrPartitionException) {
                 throw new NoSuchElementException("Tópico o partición no encontrado al consultar límites");
             }
-            throw new KafkaBrokerException("Error al consultar límites de offsets en Kafka: " + e.getMessage(), e);
+            log.error("Error de broker al consultar límites de offsets en Kafka: {}", e.getMessage(), e);
+            throw new KafkaBrokerException("Error de comunicación con el clúster Kafka", e);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            throw new KafkaBrokerException("Operación interrumpida al consultar límites de offsets", e);
+            log.warn("Operación interrumpida al consultar límites de offsets");
+            throw new KafkaBrokerException("Error de comunicación con el clúster Kafka", e);
         } catch (TimeoutException e) {
-            throw new KafkaTimeoutException("Timeout al consultar límites de offsets en Kafka", e);
+            log.warn("Timeout al consultar límites de offsets en Kafka: {}", e.getMessage());
+            throw new KafkaTimeoutException("Tiempo de espera agotado al comunicarse con el clúster Kafka", e);
         }
     }
 
@@ -820,15 +835,18 @@ public class KafkaAdminService {
                     sawConflict = true;
                 }
                 String msg = cause != null && cause.getMessage() != null ? cause.getMessage() : e.getMessage();
-                errors.put(tp, msg != null ? msg : "Error al alterar offset");
+                log.warn("Error de broker al alterar offset en {} para grupo '{}': {}", tp, groupId, msg);
+                errors.put(tp, "Error al alterar offset en el broker");
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
-                throw new KafkaBrokerException("Operación interrumpida al aplicar reset de offsets", e);
+                log.warn("Operación interrumpida al aplicar reset de offsets para grupo '{}'", groupId);
+                throw new KafkaBrokerException("Error de comunicación con el clúster Kafka", e);
             } catch (TimeoutException e) {
                 if (firstTimeout == null) {
                     firstTimeout = e;
                 }
-                errors.put(tp, "Timeout al confirmar alteración de offset en el broker");
+                log.warn("Timeout al confirmar alteración de offset en {} para grupo '{}': {}", tp, groupId, e.getMessage());
+                errors.put(tp, "Tiempo de espera agotado al confirmar alteración de offset");
             }
         }
 
@@ -838,10 +856,10 @@ public class KafkaAdminService {
                         + "' cambió de estado o inició rebalanceo durante la aplicación del reset");
             }
             if (firstTimeout != null) {
-                throw new KafkaTimeoutException("Timeout al aplicar reset de offsets para el grupo " + groupId, firstTimeout);
+                throw new KafkaTimeoutException("Tiempo de espera agotado al comunicarse con el clúster Kafka", firstTimeout);
             }
-            throw new KafkaBrokerException("No se pudo aplicar el reset de offsets en ninguna partición: "
-                    + String.join("; ", errors.values()));
+            log.error("No se pudo aplicar el reset de offsets en ninguna partición para '{}': {}", groupId, errors);
+            throw new KafkaBrokerException("Error de comunicación con el clúster Kafka");
         }
 
         return errors;
