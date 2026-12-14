@@ -467,6 +467,118 @@ class KafkaAdminServiceTest {
         assertFalse(timeoutEx.getMessage().contains("172.31"));
     }
 
+    @Test
+    void resetOffsetsNeverMarksAppliedWhenPostReadIsNullOrMissingPartition() {
+        String groupId = "eft-demo-unverified";
+        String topic = "productions.events";
+        var tp0 = new TopicPartition(topic, 0);
+
+        mockGroup(groupId, ConsumerGroupState.EMPTY, Collections.emptyList());
+        mockTopic(topic, 0);
+        mockOffsetBounds(Map.of(tp0, 0L), Map.of(tp0, 10L));
+
+        var beforeResult = mock(ListConsumerGroupOffsetsResult.class);
+        when(beforeResult.partitionsToOffsetAndMetadata()).thenReturn(
+                KafkaFuture.completedFuture(Map.of(tp0, new OffsetAndMetadata(5L))));
+        var afterResult = mock(ListConsumerGroupOffsetsResult.class);
+        when(afterResult.partitionsToOffsetAndMetadata()).thenReturn(
+                failedFuture(new RuntimeException("Broker readback timeout")));
+        when(adminClient.listConsumerGroupOffsets(groupId)).thenReturn(beforeResult, afterResult);
+
+        var alterResult = mock(AlterConsumerGroupOffsetsResult.class);
+        when(alterResult.partitionResult(tp0)).thenReturn(KafkaFuture.completedFuture(null));
+        when(adminClient.alterConsumerGroupOffsets(eq(groupId), anyMap())).thenReturn(alterResult);
+
+        var applyRequest = new ConsumerGroupOffsetResetRequest(
+                topic, List.of(0), ConsumerGroupOffsetResetRequest.ResetStrategy.EARLIEST, null, false, true);
+        ConsumerGroupOffsetResetResponse response = service.resetConsumerGroupOffsets(groupId, applyRequest);
+
+        assertFalse(response.applied());
+        assertEquals("PARTIAL_FAILURE", response.status());
+        assertEquals("FAILED", response.partitions().get(0).status());
+        assertNull(response.partitions().get(0).verifiedOffset());
+        assertTrue(response.partitions().get(0).error().contains("No se pudo verificar"));
+    }
+
+    @Test
+    void resetOffsetsNeverMarksAppliedWhenVerifiedOffsetDiffersFromTarget() {
+        String groupId = "eft-demo-discrepancy";
+        String topic = "productions.events";
+        var tp0 = new TopicPartition(topic, 0);
+
+        mockGroup(groupId, ConsumerGroupState.EMPTY, Collections.emptyList());
+        mockTopic(topic, 0);
+        mockOffsetBounds(Map.of(tp0, 0L), Map.of(tp0, 10L));
+
+        var beforeResult = mock(ListConsumerGroupOffsetsResult.class);
+        when(beforeResult.partitionsToOffsetAndMetadata()).thenReturn(
+                KafkaFuture.completedFuture(Map.of(tp0, new OffsetAndMetadata(8L))));
+        var afterResult = mock(ListConsumerGroupOffsetsResult.class);
+        when(afterResult.partitionsToOffsetAndMetadata()).thenReturn(
+                KafkaFuture.completedFuture(Map.of(tp0, new OffsetAndMetadata(8L))));
+        when(adminClient.listConsumerGroupOffsets(groupId)).thenReturn(beforeResult, afterResult);
+
+        var alterResult = mock(AlterConsumerGroupOffsetsResult.class);
+        when(alterResult.partitionResult(tp0)).thenReturn(KafkaFuture.completedFuture(null));
+        when(adminClient.alterConsumerGroupOffsets(eq(groupId), anyMap())).thenReturn(alterResult);
+
+        var applyRequest = new ConsumerGroupOffsetResetRequest(
+                topic, List.of(0), ConsumerGroupOffsetResetRequest.ResetStrategy.EARLIEST, null, false, true);
+        ConsumerGroupOffsetResetResponse response = service.resetConsumerGroupOffsets(groupId, applyRequest);
+
+        assertFalse(response.applied());
+        assertEquals("PARTIAL_FAILURE", response.status());
+        assertEquals("FAILED", response.partitions().get(0).status());
+        assertEquals(8L, response.partitions().get(0).verifiedOffset());
+        assertTrue(response.partitions().get(0).error().contains("difiere del solicitado"));
+    }
+
+    @Test
+    void resetOffsetsDifferentiatesApplyErrorFromVerificationErrorAcrossPartitions() {
+        String groupId = "eft-demo-mixed";
+        String topic = "productions.events";
+        var tp0 = new TopicPartition(topic, 0);
+        var tp1 = new TopicPartition(topic, 1);
+        var tp2 = new TopicPartition(topic, 2);
+
+        mockGroup(groupId, ConsumerGroupState.EMPTY, Collections.emptyList());
+        mockTopic(topic, 0, 1, 2);
+        mockOffsetBounds(Map.of(tp0, 0L, tp1, 0L, tp2, 0L), Map.of(tp0, 10L, tp1, 10L, tp2, 10L));
+
+        var beforeResult = mock(ListConsumerGroupOffsetsResult.class);
+        when(beforeResult.partitionsToOffsetAndMetadata()).thenReturn(
+                KafkaFuture.completedFuture(Map.of(
+                        tp0, new OffsetAndMetadata(4L),
+                        tp1, new OffsetAndMetadata(4L),
+                        tp2, new OffsetAndMetadata(4L))));
+        var afterResult = mock(ListConsumerGroupOffsetsResult.class);
+        when(afterResult.partitionsToOffsetAndMetadata()).thenReturn(
+                KafkaFuture.completedFuture(Map.of(
+                        tp0, new OffsetAndMetadata(0L),
+                        tp1, new OffsetAndMetadata(4L))));
+        when(adminClient.listConsumerGroupOffsets(groupId)).thenReturn(beforeResult, afterResult);
+
+        var alterResult = mock(AlterConsumerGroupOffsetsResult.class);
+        when(alterResult.partitionResult(tp0)).thenReturn(KafkaFuture.completedFuture(null));
+        when(alterResult.partitionResult(tp1)).thenReturn(failedFuture(new RuntimeException("Broker IO failure")));
+        when(alterResult.partitionResult(tp2)).thenReturn(KafkaFuture.completedFuture(null));
+        when(adminClient.alterConsumerGroupOffsets(eq(groupId), anyMap())).thenReturn(alterResult);
+
+        var applyRequest = new ConsumerGroupOffsetResetRequest(
+                topic, List.of(0, 1, 2), ConsumerGroupOffsetResetRequest.ResetStrategy.EARLIEST, null, false, true);
+        ConsumerGroupOffsetResetResponse response = service.resetConsumerGroupOffsets(groupId, applyRequest);
+
+        assertTrue(response.applied());
+        assertEquals("PARTIAL_FAILURE", response.status());
+        assertEquals("APPLIED", response.partitions().get(0).status());
+        assertEquals(0L, response.partitions().get(0).verifiedOffset());
+        assertEquals("FAILED", response.partitions().get(1).status());
+        assertEquals("Error al alterar offset en el broker", response.partitions().get(1).error());
+        assertEquals("FAILED", response.partitions().get(2).status());
+        assertNull(response.partitions().get(2).verifiedOffset());
+        assertTrue(response.partitions().get(2).error().contains("No se pudo verificar"));
+    }
+
     private void mockGroup(String groupId, ConsumerGroupState state, List<MemberDescription> members) {
         var desc = new ConsumerGroupDescription(
                 groupId, false, members, "range", state, new Node(1, "kafka-1", 29092));

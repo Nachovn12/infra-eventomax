@@ -555,35 +555,58 @@ public class KafkaAdminService {
         Map<TopicPartition, String> partitionErrors = executeAlterOffsets(groupId, offsetsToAlter);
         Map<TopicPartition, OffsetAndMetadata> committedAfter = fetchCommittedOffsetsSafe(groupId);
 
-        int appliedCount = 0;
+        int verifiedCount = 0;
+        int verificationIssueCount = 0;
         List<ConsumerGroupOffsetResetResponse.PartitionOffsetResetResult> finalResults = new ArrayList<>();
         for (PlannedPartitionReset p : freshPlan) {
-            String error = partitionErrors.get(p.tp());
+            String applyError = partitionErrors.get(p.tp());
             OffsetAndMetadata afterMeta = committedAfter.get(p.tp());
             Long verifiedOffset = afterMeta != null ? afterMeta.offset() : null;
-            if (error == null) {
-                appliedCount++;
+            if (applyError != null) {
+                finalResults.add(new ConsumerGroupOffsetResetResponse.PartitionOffsetResetResult(
+                        p.tp().partition(), p.previousOffset(), p.earliestOffset(), p.latestOffset(),
+                        p.targetOffset(), verifiedOffset, "FAILED", applyError));
+            } else if (verifiedOffset == null) {
+                verificationIssueCount++;
+                log.warn("No se pudo verificar offset comprometido tras reset en {} para grupo '{}' (target={})",
+                        p.tp(), groupId, p.targetOffset());
+                finalResults.add(new ConsumerGroupOffsetResetResponse.PartitionOffsetResetResult(
+                        p.tp().partition(), p.previousOffset(), p.earliestOffset(), p.latestOffset(),
+                        p.targetOffset(), null, "FAILED",
+                        "No se pudo verificar el offset comprometido tras la aplicación"));
+            } else if (verifiedOffset != p.targetOffset()) {
+                verificationIssueCount++;
+                log.warn("Discrepancia tras reset en {} para grupo '{}': target={}, verified={}",
+                        p.tp(), groupId, p.targetOffset(), verifiedOffset);
+                finalResults.add(new ConsumerGroupOffsetResetResponse.PartitionOffsetResetResult(
+                        p.tp().partition(), p.previousOffset(), p.earliestOffset(), p.latestOffset(),
+                        p.targetOffset(), verifiedOffset, "FAILED",
+                        "El offset verificado (" + verifiedOffset + ") difiere del solicitado (" + p.targetOffset() + ")"));
+            } else {
+                verifiedCount++;
                 finalResults.add(new ConsumerGroupOffsetResetResponse.PartitionOffsetResetResult(
                         p.tp().partition(), p.previousOffset(), p.earliestOffset(), p.latestOffset(),
                         p.targetOffset(), verifiedOffset, "APPLIED", null));
-            } else {
-                finalResults.add(new ConsumerGroupOffsetResetResponse.PartitionOffsetResetResult(
-                        p.tp().partition(), p.previousOffset(), p.earliestOffset(), p.latestOffset(),
-                        p.targetOffset(), verifiedOffset, "FAILED", error));
             }
         }
 
-        boolean partialFailure = appliedCount < freshPlan.size();
+        boolean partialFailure = verifiedCount < freshPlan.size();
         String overallStatus = partialFailure ? "PARTIAL_FAILURE" : "RESET_APPLIED";
-        String message = partialFailure
-                ? "Reset aplicado parcialmente (" + appliedCount + " de " + freshPlan.size() + " particiones)."
-                : "Offsets actualizados exitosamente para " + appliedCount + " partición(es).";
+        String message;
+        if (!partialFailure) {
+            message = "Offsets actualizados exitosamente para " + verifiedCount + " partición(es).";
+        } else if (verificationIssueCount > 0 && partitionErrors.isEmpty()) {
+            message = "Reset sin confirmación completa (" + verifiedCount + " de " + freshPlan.size()
+                    + " particiones verificadas; revise el estado antes de reintentar).";
+        } else {
+            message = "Reset aplicado parcialmente (" + verifiedCount + " de " + freshPlan.size() + " particiones).";
+        }
 
-        log.info("Reset offsets Kafka ejecutado: groupId={}, topic={}, partitions={}, strategy={}, status={}, appliedCount={}/{}",
-                groupId, topic, orderedPartitions, request.strategy(), overallStatus, appliedCount, freshPlan.size());
+        log.info("Reset offsets Kafka ejecutado: groupId={}, topic={}, partitions={}, strategy={}, status={}, verifiedCount={}/{}, verificationIssues={}",
+                groupId, topic, orderedPartitions, request.strategy(), overallStatus, verifiedCount, freshPlan.size(), verificationIssueCount);
 
         return new ConsumerGroupOffsetResetResponse(
-                groupId, topic, request.strategy().name(), false, appliedCount > 0,
+                groupId, topic, request.strategy().name(), false, verifiedCount > 0,
                 overallStatus, groupDesc.state().name(), message, finalResults);
     }
 
