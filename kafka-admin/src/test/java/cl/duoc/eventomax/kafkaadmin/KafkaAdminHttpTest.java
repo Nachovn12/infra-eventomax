@@ -1,10 +1,12 @@
 package cl.duoc.eventomax.kafkaadmin;
 
 import cl.duoc.eventomax.kafkaadmin.dto.ConsumerGroupDetailResponse;
+import cl.duoc.eventomax.kafkaadmin.dto.ConsumerGroupOffsetResetResponse;
 import cl.duoc.eventomax.kafkaadmin.dto.ConsumerGroupSummaryResponse;
 import cl.duoc.eventomax.kafkaadmin.dto.TopicOperationResponse;
 import cl.duoc.eventomax.kafkaadmin.dto.TopicResponse;
 import cl.duoc.eventomax.kafkaadmin.dto.TopicSummaryResponse;
+import cl.duoc.eventomax.kafkaadmin.exception.KafkaTimeoutException;
 import cl.duoc.eventomax.kafkaadmin.service.KafkaAdminService;
 import org.apache.kafka.clients.admin.AdminClient;
 import org.junit.jupiter.api.BeforeEach;
@@ -16,6 +18,7 @@ import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.boot.webmvc.test.autoconfigure.MockMvcPrint;
 import org.springframework.http.MediaType;
+import org.springframework.security.access.AccessDeniedException;
 import org.springframework.security.oauth2.jwt.BadJwtException;
 import org.springframework.security.oauth2.jwt.Jwt;
 import org.springframework.security.oauth2.jwt.JwtDecoder;
@@ -26,6 +29,7 @@ import java.time.Instant;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.NoSuchElementException;
 
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
@@ -231,6 +235,25 @@ class KafkaAdminHttpTest {
     }
 
     @Test
+    void adminGetConsumerGroupDetailPreservesNullLagWhenUncommitted() throws Exception {
+        when(kafkaAdminService.getConsumerGroup("audit-group-audit-retry")).thenReturn(
+                new ConsumerGroupDetailResponse("audit-group-audit-retry", "STABLE", "range", 1, List.of(
+                        new ConsumerGroupDetailResponse.MemberInfoResponse("member-1", "client-1", "/127.0.0.1", List.of("productions.events-0"))
+                ), null, List.of(
+                        new ConsumerGroupDetailResponse.PartitionOffsetResponse("productions.events", 0, null, 15L, null)
+                ))
+        );
+
+        mvc.perform(get(BASE + "/consumer-groups/audit-group-audit-retry")
+                .header("Authorization", "Bearer test-token"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.totalLag").value(org.hamcrest.Matchers.nullValue()))
+                .andExpect(jsonPath("$.partitionOffsets[0].currentOffset").value(org.hamcrest.Matchers.nullValue()))
+                .andExpect(jsonPath("$.partitionOffsets[0].endOffset").value(15))
+                .andExpect(jsonPath("$.partitionOffsets[0].lag").value(org.hamcrest.Matchers.nullValue()));
+    }
+
+    @Test
     void invalidTopicNameIs400() throws Exception {
         String invalidPayload = """
                 {
@@ -245,5 +268,175 @@ class KafkaAdminHttpTest {
                 .contentType(MediaType.APPLICATION_JSON)
                 .content(invalidPayload))
                 .andExpect(status().isBadRequest());
+    }
+
+    @Test
+    void resetOffsetsWithoutJwtOrInvalidJwtIs401() throws Exception {
+        String body = """
+                {
+                  "topic": "productions.events",
+                  "partitions": [0],
+                  "strategy": "EARLIEST"
+                }
+                """;
+        mvc.perform(post(BASE + "/consumer-groups/eft-demo-replay/offsets/reset")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(body))
+                .andExpect(status().isUnauthorized());
+
+        when(decoder.decode("test-token")).thenThrow(new BadJwtException("expired"));
+        mvc.perform(post(BASE + "/consumer-groups/eft-demo-replay/offsets/reset")
+                        .header("Authorization", "Bearer test-token")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(body))
+                .andExpect(status().isUnauthorized());
+    }
+
+    @Test
+    void resetOffsetsNonAdminOrMissingScopeIs403() throws Exception {
+        String body = """
+                {
+                  "topic": "productions.events",
+                  "partitions": [0],
+                  "strategy": "EARLIEST"
+                }
+                """;
+        identity(List.of("Productor"), "access_as_user");
+        mvc.perform(post(BASE + "/consumer-groups/eft-demo-replay/offsets/reset")
+                        .header("Authorization", "Bearer test-token")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(body))
+                .andExpect(status().isForbidden());
+
+        identity(List.of("Admin"), "other_scope");
+        mvc.perform(post(BASE + "/consumer-groups/eft-demo-replay/offsets/reset")
+                        .header("Authorization", "Bearer test-token")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(body))
+                .andExpect(status().isForbidden());
+    }
+
+    @Test
+    void resetOffsetsAdminPreviewAndApplyReturn200() throws Exception {
+        when(kafkaAdminService.resetConsumerGroupOffsets(eq("eft-demo-replay"), any()))
+                .thenReturn(new ConsumerGroupOffsetResetResponse(
+                        "eft-demo-replay", "productions.events", "EARLIEST", true, false,
+                        "PREVIEW", "STABLE", "Vista previa",
+                        List.of(new ConsumerGroupOffsetResetResponse.PartitionOffsetResetResult(
+                                0, 12L, 0L, 15L, 0L, null, "PREVIEW", null))));
+
+        String previewBody = """
+                {
+                  "topic": "productions.events",
+                  "partitions": [0],
+                  "strategy": "EARLIEST"
+                }
+                """;
+        mvc.perform(post(BASE + "/consumer-groups/eft-demo-replay/offsets/reset")
+                        .header("Authorization", "Bearer test-token")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(previewBody))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.dryRun").value(true))
+                .andExpect(jsonPath("$.status").value("PREVIEW"))
+                .andExpect(jsonPath("$.groupState").value("STABLE"));
+
+        when(kafkaAdminService.resetConsumerGroupOffsets(eq("eft-demo-replay"), any()))
+                .thenReturn(new ConsumerGroupOffsetResetResponse(
+                        "eft-demo-replay", "productions.events", "EARLIEST", false, true,
+                        "RESET_APPLIED", "EMPTY", "Aplicado",
+                        List.of(new ConsumerGroupOffsetResetResponse.PartitionOffsetResetResult(
+                                0, null, 0L, 15L, 0L, 0L, "APPLIED", null))));
+
+        String applyBody = """
+                {
+                  "topic": "productions.events",
+                  "partitions": [0],
+                  "strategy": "EARLIEST",
+                  "dryRun": false,
+                  "confirm": true
+                }
+                """;
+        mvc.perform(post(BASE + "/consumer-groups/eft-demo-replay/offsets/reset")
+                        .header("Authorization", "Bearer test-token")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(applyBody))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.dryRun").value(false))
+                .andExpect(jsonPath("$.applied").value(true))
+                .andExpect(jsonPath("$.status").value("RESET_APPLIED"))
+                .andExpect(jsonPath("$.partitions[0].verifiedOffset").value(0));
+    }
+
+    @Test
+    void resetOffsetsInvalidJsonAndDomainErrorsMapCorrectly() throws Exception {
+        String emptyPartitions = """
+                {
+                  "topic": "productions.events",
+                  "partitions": [],
+                  "strategy": "EARLIEST"
+                }
+                """;
+        mvc.perform(post(BASE + "/consumer-groups/eft-demo-replay/offsets/reset")
+                        .header("Authorization", "Bearer test-token")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(emptyPartitions))
+                .andExpect(status().isBadRequest());
+
+        String unknownProperty = """
+                {
+                  "topic": "productions.events",
+                  "partitions": [0],
+                  "strategy": "EARLIEST",
+                  "unexpectedField": true
+                }
+                """;
+        mvc.perform(post(BASE + "/consumer-groups/eft-demo-replay/offsets/reset")
+                        .header("Authorization", "Bearer test-token")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(unknownProperty))
+                .andExpect(status().isBadRequest());
+
+        String validBody = """
+                {
+                  "topic": "productions.events",
+                  "partitions": [0],
+                  "strategy": "EARLIEST",
+                  "dryRun": false,
+                  "confirm": true
+                }
+                """;
+
+        when(kafkaAdminService.resetConsumerGroupOffsets(eq("report-group"), any()))
+                .thenThrow(new AccessDeniedException("Grupo protegido"));
+        mvc.perform(post(BASE + "/consumer-groups/report-group/offsets/reset")
+                        .header("Authorization", "Bearer test-token")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(validBody))
+                .andExpect(status().isForbidden());
+
+        when(kafkaAdminService.resetConsumerGroupOffsets(eq("eft-demo-missing"), any()))
+                .thenThrow(new NoSuchElementException("No existe"));
+        mvc.perform(post(BASE + "/consumer-groups/eft-demo-missing/offsets/reset")
+                        .header("Authorization", "Bearer test-token")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(validBody))
+                .andExpect(status().isNotFound());
+
+        when(kafkaAdminService.resetConsumerGroupOffsets(eq("eft-demo-active"), any()))
+                .thenThrow(new IllegalStateException("Grupo activo"));
+        mvc.perform(post(BASE + "/consumer-groups/eft-demo-active/offsets/reset")
+                        .header("Authorization", "Bearer test-token")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(validBody))
+                .andExpect(status().isConflict());
+
+        when(kafkaAdminService.resetConsumerGroupOffsets(eq("eft-demo-timeout"), any()))
+                .thenThrow(new KafkaTimeoutException("Timeout", new RuntimeException("t")));
+        mvc.perform(post(BASE + "/consumer-groups/eft-demo-timeout/offsets/reset")
+                        .header("Authorization", "Bearer test-token")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(validBody))
+                .andExpect(status().isGatewayTimeout());
     }
 }

@@ -78,7 +78,31 @@ server {
     }
 
     # --- EventoMax BFF: /api/**, /actuator/**, /swagger-ui/**, /v3/api-docs/** ---
-    location / {
+    location /api/ {
+        set $bff_upstream ${BFF_UPSTREAM};
+        proxy_pass http://$bff_upstream;
+        proxy_http_version 1.1;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $forwarded_proto;
+        proxy_set_header X-Forwarded-Host $http_host;
+        proxy_read_timeout 60s;
+    }
+
+    location /actuator/ {
+        set $bff_upstream ${BFF_UPSTREAM};
+        proxy_pass http://$bff_upstream;
+        proxy_http_version 1.1;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $forwarded_proto;
+        proxy_set_header X-Forwarded-Host $http_host;
+        proxy_read_timeout 60s;
+    }
+
+    location = /swagger-ui.html {
         set $bff_upstream ${BFF_UPSTREAM};
         proxy_pass http://$bff_upstream;
         proxy_http_version 1.1;
@@ -88,6 +112,56 @@ server {
         proxy_set_header X-Forwarded-Proto $forwarded_proto;
         proxy_set_header X-Forwarded-Host $http_host;
         proxy_redirect ~^https?://[^/]+(/(?:swagger-ui|v3/api-docs).*)$ $1;
+        proxy_read_timeout 60s;
+    }
+
+    location /swagger-ui/ {
+        set $bff_upstream ${BFF_UPSTREAM};
+        proxy_pass http://$bff_upstream;
+        proxy_http_version 1.1;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $forwarded_proto;
+        proxy_set_header X-Forwarded-Host $http_host;
+        proxy_redirect ~^https?://[^/]+(/(?:swagger-ui|v3/api-docs).*)$ $1;
+        proxy_read_timeout 60s;
+    }
+
+    location = /v3/api-docs {
+        set $bff_upstream ${BFF_UPSTREAM};
+        proxy_pass http://$bff_upstream;
+        proxy_http_version 1.1;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $forwarded_proto;
+        proxy_set_header X-Forwarded-Host $http_host;
+        proxy_read_timeout 60s;
+    }
+
+    location /v3/api-docs/ {
+        set $bff_upstream ${BFF_UPSTREAM};
+        proxy_pass http://$bff_upstream;
+        proxy_http_version 1.1;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $forwarded_proto;
+        proxy_set_header X-Forwarded-Host $http_host;
+        proxy_read_timeout 60s;
+    }
+
+    # --- EventoMax Frontend SPA (Docker Nginx) ---
+    location / {
+        set $frontend_upstream ${FRONTEND_UPSTREAM};
+        proxy_pass http://$frontend_upstream;
+        proxy_http_version 1.1;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $forwarded_proto;
+        proxy_set_header X-Forwarded-Host $http_host;
         proxy_read_timeout 60s;
     }
 }

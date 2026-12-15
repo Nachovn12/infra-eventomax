@@ -1,3 +1,4 @@
+
 name: Infra & Rabbit Admin CI
 
 on:
@@ -40,3 +41,34 @@ jobs:
         with:
           name: rabbit-admin-test-reports
           path: rabbit-admin/target/surefire-reports/
+
+  verify-kafka-admin:
+    name: Build & Verify Kafka Admin (Java 25)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 25 (Eclipse Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '25'
+          cache: 'maven'
+
+      - name: Run verification test suite
+        working-directory: kafka-admin
+        run: bash mvnw -B -ntp verify
+
+      - name: Build Docker container
+        working-directory: kafka-admin
+        run: docker build -t eventomax-kafka-admin:ci .
+
+      - name: Upload Surefire Test Reports
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: kafka-admin-test-reports
+          path: kafka-admin/target/surefire-reports/

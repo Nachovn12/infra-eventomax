@@ -9,12 +9,12 @@ services:
     restart: unless-stopped
     environment:
       RABBITMQ_NODENAME: rabbit@rabbitmq-1
-      RABBITMQ_ERLANG_COOKIE: "${RABBITMQ_ERLANG_COOKIE:-eventomax_secret_cluster_cookie}"
-      RABBITMQ_DEFAULT_USER: "${RABBITMQ_DEFAULT_USER:-eventomax}"
-      RABBITMQ_DEFAULT_PASS: "${RABBITMQ_DEFAULT_PASS:-eventomax}"
+      RABBITMQ_ERLANG_COOKIE: "${RABBITMQ_ERLANG_COOKIE:?RABBITMQ_ERLANG_COOKIE is required}"
+      RABBITMQ_DEFAULT_USER: "${RABBITMQ_DEFAULT_USER:?RABBITMQ_DEFAULT_USER is required}"
+      RABBITMQ_DEFAULT_PASS: "${RABBITMQ_DEFAULT_PASS:?RABBITMQ_DEFAULT_PASS is required}"
     ports:
       - "5672:5672"
-      - "127.0.0.1:15672:15672"
+      - "${RABBITMQ_MGMT_BIND_HOST:-127.0.0.1}:${RABBITMQ_MGMT_PORT_1:-15672}:15672"
     networks:
       - eventomax-net
     volumes:
@@ -36,12 +36,12 @@ services:
     restart: unless-stopped
     environment:
       RABBITMQ_NODENAME: rabbit@rabbitmq-2
-      RABBITMQ_ERLANG_COOKIE: "${RABBITMQ_ERLANG_COOKIE:-eventomax_secret_cluster_cookie}"
-      RABBITMQ_DEFAULT_USER: "${RABBITMQ_DEFAULT_USER:-eventomax}"
-      RABBITMQ_DEFAULT_PASS: "${RABBITMQ_DEFAULT_PASS:-eventomax}"
+      RABBITMQ_ERLANG_COOKIE: "${RABBITMQ_ERLANG_COOKIE:?RABBITMQ_ERLANG_COOKIE is required}"
+      RABBITMQ_DEFAULT_USER: "${RABBITMQ_DEFAULT_USER:?RABBITMQ_DEFAULT_USER is required}"
+      RABBITMQ_DEFAULT_PASS: "${RABBITMQ_DEFAULT_PASS:?RABBITMQ_DEFAULT_PASS is required}"
     ports:
       - "5673:5672"
-      - "127.0.0.1:15673:15672"
+      - "${RABBITMQ_MGMT_BIND_HOST:-127.0.0.1}:${RABBITMQ_MGMT_PORT_2:-15673}:15672"
     networks:
       - eventomax-net
     depends_on:

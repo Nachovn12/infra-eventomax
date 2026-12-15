@@ -1,6 +1,8 @@
 package cl.duoc.eventomax.kafkaadmin.service;
 
 import cl.duoc.eventomax.kafkaadmin.dto.ConsumerGroupDetailResponse;
+import cl.duoc.eventomax.kafkaadmin.dto.ConsumerGroupOffsetResetRequest;
+import cl.duoc.eventomax.kafkaadmin.dto.ConsumerGroupOffsetResetResponse;
 import cl.duoc.eventomax.kafkaadmin.dto.ConsumerGroupSummaryResponse;
 import cl.duoc.eventomax.kafkaadmin.dto.TopicConfigUpdateRequest;
 import cl.duoc.eventomax.kafkaadmin.dto.TopicOperationResponse;
@@ -8,19 +10,27 @@ import cl.duoc.eventomax.kafkaadmin.dto.TopicPartitionsUpdateRequest;
 import cl.duoc.eventomax.kafkaadmin.dto.TopicRequest;
 import cl.duoc.eventomax.kafkaadmin.dto.TopicResponse;
 import cl.duoc.eventomax.kafkaadmin.dto.TopicSummaryResponse;
+import cl.duoc.eventomax.kafkaadmin.exception.KafkaBrokerException;
+import cl.duoc.eventomax.kafkaadmin.exception.KafkaTimeoutException;
 import org.apache.kafka.clients.admin.*;
 import org.apache.kafka.clients.consumer.OffsetAndMetadata;
+import org.apache.kafka.common.ConsumerGroupState;
 import org.apache.kafka.common.Node;
 import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.TopicPartitionInfo;
 import org.apache.kafka.common.config.ConfigResource;
 import org.apache.kafka.common.errors.GroupIdNotFoundException;
+import org.apache.kafka.common.errors.GroupNotEmptyException;
 import org.apache.kafka.common.errors.InvalidConfigurationException;
 import org.apache.kafka.common.errors.InvalidPartitionsException;
+import org.apache.kafka.common.errors.RebalanceInProgressException;
 import org.apache.kafka.common.errors.TopicExistsException;
 import org.apache.kafka.common.errors.UnknownTopicOrPartitionException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.security.access.AccessDeniedException;
 import org.springframework.stereotype.Service;
 
 import java.util.*;
@@ -66,10 +76,38 @@ public class KafkaAdminService {
             "max.compaction.lag.ms"
     );
 
+    private static final List<String> DEFAULT_ALLOWED_RESET_PREFIXES = List.of("eft-demo-");
+
     private final AdminClient adminClient;
+    private final Set<String> protectedGroups;
+    private final List<String> resetAllowedGroupPrefixes;
 
     public KafkaAdminService(AdminClient adminClient) {
+        this(adminClient, List.of(), DEFAULT_ALLOWED_RESET_PREFIXES);
+    }
+
+    @Autowired
+    public KafkaAdminService(
+            AdminClient adminClient,
+            @Value("${eventomax.kafka-admin.protected-groups:}") List<String> extraProtectedGroups,
+            @Value("${eventomax.kafka-admin.reset-allowed-group-prefixes:eft-demo-}") List<String> resetAllowedGroupPrefixes) {
         this.adminClient = adminClient;
+        Set<String> mergedProtected = new HashSet<>(PROTECTED_GROUPS);
+        if (extraProtectedGroups != null) {
+            extraProtectedGroups.stream()
+                    .filter(Objects::nonNull)
+                    .map(String::trim)
+                    .filter(s -> !s.isEmpty())
+                    .forEach(mergedProtected::add);
+        }
+        this.protectedGroups = Collections.unmodifiableSet(mergedProtected);
+        this.resetAllowedGroupPrefixes = resetAllowedGroupPrefixes == null
+                ? List.of()
+                : resetAllowedGroupPrefixes.stream()
+                        .filter(Objects::nonNull)
+                        .map(String::trim)
+                        .filter(s -> !s.isEmpty())
+                        .toList();
     }
 
     public List<TopicSummaryResponse> listTopics() {
@@ -357,9 +395,12 @@ public class KafkaAdminService {
                     .toList();
 
             List<ConsumerGroupDetailResponse.PartitionOffsetResponse> partitionOffsets = fetchPartitionOffsets(groupId, desc);
-            long totalLag = partitionOffsets.stream()
-                    .mapToLong(ConsumerGroupDetailResponse.PartitionOffsetResponse::lag)
-                    .sum();
+            Long totalLag = (!partitionOffsets.isEmpty()
+                    && partitionOffsets.stream().allMatch(po -> po.lag() != null))
+                    ? partitionOffsets.stream()
+                            .mapToLong(ConsumerGroupDetailResponse.PartitionOffsetResponse::lag)
+                            .sum()
+                    : null;
 
             return new ConsumerGroupDetailResponse(
                     desc.groupId(),
@@ -385,7 +426,7 @@ public class KafkaAdminService {
     }
 
     public TopicOperationResponse deleteConsumerGroup(String groupId) {
-        if (PROTECTED_GROUPS.contains(groupId)) {
+        if (isProtectedGroup(groupId)) {
             throw new IllegalArgumentException("No está permitido eliminar el grupo de consumidores protegido del dominio: " + groupId);
         }
 
@@ -444,9 +485,11 @@ public class KafkaAdminService {
                 .map(tp -> {
                     OffsetAndMetadata committedMeta = finalCommitted.get(tp);
                     ListOffsetsResult.ListOffsetsResultInfo endInfo = endOffsets.get(tp);
-                    long endOffset = endInfo != null ? endInfo.offset() : 0L;
-                    long currentOffset = committedMeta != null ? committedMeta.offset() : endOffset;
-                    long lag = Math.max(0L, endOffset - currentOffset);
+                    Long endOffset = endInfo != null ? endInfo.offset() : null;
+                    Long currentOffset = committedMeta != null ? committedMeta.offset() : null;
+                    Long lag = (currentOffset != null && endOffset != null)
+                            ? Math.max(0L, endOffset - currentOffset)
+                            : null;
                     return new ConsumerGroupDetailResponse.PartitionOffsetResponse(
                             tp.topic(), tp.partition(), currentOffset, endOffset, lag
                     );
@@ -455,6 +498,413 @@ public class KafkaAdminService {
                         .thenComparingInt(ConsumerGroupDetailResponse.PartitionOffsetResponse::partition))
                 .toList();
     }
+
+    public ConsumerGroupOffsetResetResponse resetConsumerGroupOffsets(
+            String groupId, ConsumerGroupOffsetResetRequest request) {
+        validateResetGroupAccess(groupId);
+        List<Integer> orderedPartitions = validateResetRequest(request);
+        String topic = request.topic().trim();
+        boolean dryRun = Boolean.TRUE.equals(request.dryRun());
+
+        ConsumerGroupDescription groupDesc = describeConsumerGroupOrThrow(groupId);
+        TopicDescription topicDesc = describeTopicOrThrow(topic);
+        validateTopicPartitionsExist(topic, topicDesc, orderedPartitions);
+
+        List<TopicPartition> topicPartitions = orderedPartitions.stream()
+                .map(p -> new TopicPartition(topic, p))
+                .toList();
+
+        if (dryRun) {
+            Map<TopicPartition, OffsetAndMetadata> committedBefore = fetchCommittedOffsets(groupId);
+            OffsetBounds bounds = fetchOffsetBounds(topicPartitions);
+            List<PlannedPartitionReset> planned = buildResetPlan(topicPartitions, request, committedBefore, bounds);
+
+            String groupState = groupDesc.state().name();
+            int memberCount = groupDesc.members() != null ? groupDesc.members().size() : 0;
+            String message = (groupDesc.state() == ConsumerGroupState.EMPTY && memberCount == 0)
+                    ? "Vista previa calculada para " + planned.size() + " partición(es); no se modificaron offsets en el broker."
+                    : "Vista previa calculada para " + planned.size() + " partición(es) (grupo en estado " + groupState
+                    + " con " + memberCount + " miembro(s) activo(s); debe estar EMPTY para aplicar); no se modificaron offsets en el broker.";
+
+            List<ConsumerGroupOffsetResetResponse.PartitionOffsetResetResult> previewResults = planned.stream()
+                    .map(p -> new ConsumerGroupOffsetResetResponse.PartitionOffsetResetResult(
+                            p.tp().partition(), p.previousOffset(), p.earliestOffset(), p.latestOffset(),
+                            p.targetOffset(), null, "PREVIEW", null))
+                    .toList();
+
+            log.info("Preview reset offsets Kafka: groupId={}, topic={}, partitions={}, strategy={}, groupState={}",
+                    groupId, topic, orderedPartitions, request.strategy(), groupState);
+
+            return new ConsumerGroupOffsetResetResponse(
+                    groupId, topic, request.strategy().name(), true, false,
+                    "PREVIEW", groupState, message, previewResults);
+        }
+
+        int activeMembers = groupDesc.members() != null ? groupDesc.members().size() : 0;
+        if (groupDesc.state() != ConsumerGroupState.EMPTY || activeMembers > 0) {
+            throw new IllegalStateException("No se pueden resetear offsets: el grupo '" + groupId
+                    + "' debe estar EMPTY sin miembros activos (estado actual: " + groupDesc.state().name()
+                    + ", miembros: " + activeMembers + ")");
+        }
+
+        // Leer committedBefore y límites inmediatamente antes de alterar offsets tras validar EMPTY
+        Map<TopicPartition, OffsetAndMetadata> committedBefore = fetchCommittedOffsets(groupId);
+        OffsetBounds freshBounds = fetchOffsetBounds(topicPartitions);
+        List<PlannedPartitionReset> freshPlan = buildResetPlan(topicPartitions, request, committedBefore, freshBounds);
+
+        Map<TopicPartition, OffsetAndMetadata> offsetsToAlter = new LinkedHashMap<>();
+        for (PlannedPartitionReset p : freshPlan) {
+            offsetsToAlter.put(p.tp(), new OffsetAndMetadata(p.targetOffset()));
+        }
+
+        Map<TopicPartition, String> partitionErrors = executeAlterOffsets(groupId, offsetsToAlter);
+        Map<TopicPartition, OffsetAndMetadata> committedAfter = fetchCommittedOffsetsSafe(groupId);
+
+        int verifiedCount = 0;
+        int verificationIssueCount = 0;
+        List<ConsumerGroupOffsetResetResponse.PartitionOffsetResetResult> finalResults = new ArrayList<>();
+        for (PlannedPartitionReset p : freshPlan) {
+            String applyError = partitionErrors.get(p.tp());
+            OffsetAndMetadata afterMeta = committedAfter.get(p.tp());
+            Long verifiedOffset = afterMeta != null ? afterMeta.offset() : null;
+            if (applyError != null) {
+                finalResults.add(new ConsumerGroupOffsetResetResponse.PartitionOffsetResetResult(
+                        p.tp().partition(), p.previousOffset(), p.earliestOffset(), p.latestOffset(),
+                        p.targetOffset(), verifiedOffset, "FAILED", applyError));
+            } else if (verifiedOffset == null) {
+                verificationIssueCount++;
+                log.warn("No se pudo verificar offset comprometido tras reset en {} para grupo '{}' (target={})",
+                        p.tp(), groupId, p.targetOffset());
+                finalResults.add(new ConsumerGroupOffsetResetResponse.PartitionOffsetResetResult(
+                        p.tp().partition(), p.previousOffset(), p.earliestOffset(), p.latestOffset(),
+                        p.targetOffset(), null, "FAILED",
+                        "No se pudo verificar el offset comprometido tras la aplicación"));
+            } else if (verifiedOffset != p.targetOffset()) {
+                verificationIssueCount++;
+                log.warn("Discrepancia tras reset en {} para grupo '{}': target={}, verified={}",
+                        p.tp(), groupId, p.targetOffset(), verifiedOffset);
+                finalResults.add(new ConsumerGroupOffsetResetResponse.PartitionOffsetResetResult(
+                        p.tp().partition(), p.previousOffset(), p.earliestOffset(), p.latestOffset(),
+                        p.targetOffset(), verifiedOffset, "FAILED",
+                        "El offset verificado (" + verifiedOffset + ") difiere del solicitado (" + p.targetOffset() + ")"));
+            } else {
+                verifiedCount++;
+                finalResults.add(new ConsumerGroupOffsetResetResponse.PartitionOffsetResetResult(
+                        p.tp().partition(), p.previousOffset(), p.earliestOffset(), p.latestOffset(),
+                        p.targetOffset(), verifiedOffset, "APPLIED", null));
+            }
+        }
+
+        boolean partialFailure = verifiedCount < freshPlan.size();
+        String overallStatus = partialFailure ? "PARTIAL_FAILURE" : "RESET_APPLIED";
+        String message;
+        if (!partialFailure) {
+            message = "Offsets actualizados exitosamente para " + verifiedCount + " partición(es).";
+        } else if (verificationIssueCount > 0 && partitionErrors.isEmpty()) {
+            message = "Reset sin confirmación completa (" + verifiedCount + " de " + freshPlan.size()
+                    + " particiones verificadas; revise el estado antes de reintentar).";
+        } else {
+            message = "Reset aplicado parcialmente (" + verifiedCount + " de " + freshPlan.size() + " particiones).";
+        }
+
+        log.info("Reset offsets Kafka ejecutado: groupId={}, topic={}, partitions={}, strategy={}, status={}, verifiedCount={}/{}, verificationIssues={}",
+                groupId, topic, orderedPartitions, request.strategy(), overallStatus, verifiedCount, freshPlan.size(), verificationIssueCount);
+
+        return new ConsumerGroupOffsetResetResponse(
+                groupId, topic, request.strategy().name(), false, verifiedCount > 0,
+                overallStatus, groupDesc.state().name(), message, finalResults);
+    }
+
+    private boolean isProtectedGroup(String groupId) {
+        return groupId != null && protectedGroups.contains(groupId);
+    }
+
+    private boolean isResetAllowedGroup(String groupId) {
+        return resetAllowedGroupPrefixes.stream().anyMatch(groupId::startsWith);
+    }
+
+    private void validateResetGroupAccess(String groupId) {
+        if (groupId == null || groupId.isBlank()) {
+            throw new IllegalArgumentException("El identificador del grupo de consumidores es obligatorio");
+        }
+        if (isProtectedGroup(groupId)) {
+            log.warn("Acceso denegado a reset de offsets: grupo protegido '{}'", groupId);
+            throw new AccessDeniedException("Operación no permitida para el grupo de consumidores indicado");
+        }
+        if (!isResetAllowedGroup(groupId)) {
+            log.warn("Acceso denegado a reset de offsets: grupo '{}' fuera de la allowlist {}", groupId, resetAllowedGroupPrefixes);
+            throw new AccessDeniedException("Operación no permitida para el grupo de consumidores indicado");
+        }
+    }
+
+    private List<Integer> validateResetRequest(ConsumerGroupOffsetResetRequest request) {
+        if (request == null) {
+            throw new IllegalArgumentException("El cuerpo de la solicitud de reset es obligatorio");
+        }
+        if (request.topic() == null || request.topic().isBlank()) {
+            throw new IllegalArgumentException("El nombre del tópico es obligatorio");
+        }
+        String topic = request.topic().trim();
+        if (topic.startsWith("__")) {
+            throw new IllegalArgumentException("No está permitido resetear offsets sobre tópicos internos de Kafka: " + topic);
+        }
+        if (request.partitions() == null || request.partitions().isEmpty()) {
+            throw new IllegalArgumentException("Debe especificar al menos una partición");
+        }
+        if (request.strategy() == null) {
+            throw new IllegalArgumentException("La estrategia de reset es obligatoria");
+        }
+
+        Set<Integer> unique = new LinkedHashSet<>();
+        for (Integer partition : request.partitions()) {
+            if (partition == null || partition < 0) {
+                throw new IllegalArgumentException("Cada partición debe ser un entero mayor o igual a 0");
+            }
+            if (!unique.add(partition)) {
+                throw new IllegalArgumentException("La lista de particiones contiene valores duplicados: " + partition);
+            }
+        }
+
+        if (request.strategy() == ConsumerGroupOffsetResetRequest.ResetStrategy.OFFSET) {
+            if (request.targetOffset() == null || request.targetOffset() < 0) {
+                throw new IllegalArgumentException("targetOffset es obligatorio y debe ser >= 0 cuando strategy es OFFSET");
+            }
+        } else if (request.targetOffset() != null) {
+            throw new IllegalArgumentException("targetOffset solo puede especificarse cuando strategy es OFFSET");
+        }
+
+        boolean dryRun = Boolean.TRUE.equals(request.dryRun());
+        boolean confirm = Boolean.TRUE.equals(request.confirm());
+        if (!dryRun && !confirm) {
+            throw new IllegalArgumentException("Para aplicar el reset de offsets debe enviar dryRun=false y confirm=true");
+        }
+
+        return unique.stream().sorted().toList();
+    }
+
+    private ConsumerGroupDescription describeConsumerGroupOrThrow(String groupId) {
+        try {
+            DescribeConsumerGroupsResult result = adminClient.describeConsumerGroups(Collections.singletonList(groupId));
+            ConsumerGroupDescription desc = result.all().get(TIMEOUT_SECONDS, TimeUnit.SECONDS).get(groupId);
+            if (desc == null || desc.state() == ConsumerGroupState.DEAD) {
+                throw new NoSuchElementException("Grupo de consumidores no encontrado: " + groupId);
+            }
+            return desc;
+        } catch (ExecutionException e) {
+            if (e.getCause() instanceof GroupIdNotFoundException) {
+                throw new NoSuchElementException("Grupo de consumidores no encontrado: " + groupId);
+            }
+            log.error("Error de broker al consultar grupo de consumidores '{}': {}", groupId, e.getMessage(), e);
+            throw new KafkaBrokerException("Error de comunicación con el clúster Kafka", e);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            log.warn("Operación interrumpida al consultar grupo de consumidores '{}'", groupId);
+            throw new KafkaBrokerException("Error de comunicación con el clúster Kafka", e);
+        } catch (TimeoutException e) {
+            log.warn("Timeout al consultar grupo de consumidores '{}' en Kafka: {}", groupId, e.getMessage());
+            throw new KafkaTimeoutException("Tiempo de espera agotado al comunicarse con el clúster Kafka", e);
+        }
+    }
+
+    private TopicDescription describeTopicOrThrow(String topicName) {
+        try {
+            DescribeTopicsResult result = adminClient.describeTopics(Collections.singletonList(topicName));
+            TopicDescription desc = result.allTopicNames().get(TIMEOUT_SECONDS, TimeUnit.SECONDS).get(topicName);
+            if (desc == null) {
+                throw new NoSuchElementException("Tópico no encontrado: " + topicName);
+            }
+            return desc;
+        } catch (ExecutionException e) {
+            if (e.getCause() instanceof UnknownTopicOrPartitionException) {
+                throw new NoSuchElementException("Tópico no encontrado: " + topicName);
+            }
+            log.error("Error de broker al consultar tópico '{}': {}", topicName, e.getMessage(), e);
+            throw new KafkaBrokerException("Error de comunicación con el clúster Kafka", e);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            log.warn("Operación interrumpida al consultar tópico '{}'", topicName);
+            throw new KafkaBrokerException("Error de comunicación con el clúster Kafka", e);
+        } catch (TimeoutException e) {
+            log.warn("Timeout al consultar tópico '{}' en Kafka: {}", topicName, e.getMessage());
+            throw new KafkaTimeoutException("Tiempo de espera agotado al comunicarse con el clúster Kafka", e);
+        }
+    }
+
+    private void validateTopicPartitionsExist(String topicName, TopicDescription topicDesc, List<Integer> partitions) {
+        Set<Integer> existingPartitions = topicDesc.partitions().stream()
+                .map(TopicPartitionInfo::partition)
+                .collect(Collectors.toSet());
+        for (Integer partition : partitions) {
+            if (!existingPartitions.contains(partition)) {
+                throw new IllegalArgumentException("La partición " + partition + " no existe en el tópico " + topicName);
+            }
+        }
+    }
+
+    private Map<TopicPartition, OffsetAndMetadata> fetchCommittedOffsets(String groupId) {
+        try {
+            ListConsumerGroupOffsetsResult result = adminClient.listConsumerGroupOffsets(groupId);
+            Map<TopicPartition, OffsetAndMetadata> committed = result != null
+                    ? result.partitionsToOffsetAndMetadata().get(TIMEOUT_SECONDS, TimeUnit.SECONDS)
+                    : Collections.emptyMap();
+            return committed != null ? committed : Collections.emptyMap();
+        } catch (ExecutionException e) {
+            if (e.getCause() instanceof GroupIdNotFoundException) {
+                throw new NoSuchElementException("Grupo de consumidores no encontrado: " + groupId);
+            }
+            log.error("Error de broker al consultar offsets confirmados de '{}': {}", groupId, e.getMessage(), e);
+            throw new KafkaBrokerException("Error de comunicación con el clúster Kafka", e);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            log.warn("Operación interrumpida al consultar offsets de '{}'", groupId);
+            throw new KafkaBrokerException("Error de comunicación con el clúster Kafka", e);
+        } catch (TimeoutException e) {
+            log.warn("Timeout al consultar offsets de '{}' en Kafka: {}", groupId, e.getMessage());
+            throw new KafkaTimeoutException("Tiempo de espera agotado al comunicarse con el clúster Kafka", e);
+        }
+    }
+
+    private Map<TopicPartition, OffsetAndMetadata> fetchCommittedOffsetsSafe(String groupId) {
+        try {
+            return fetchCommittedOffsets(groupId);
+        } catch (Exception e) {
+            log.warn("No se pudo releer offsets tras alteración para {}: {}", groupId, e.getMessage());
+            return Collections.emptyMap();
+        }
+    }
+
+    private OffsetBounds fetchOffsetBounds(List<TopicPartition> topicPartitions) {
+        try {
+            Map<TopicPartition, OffsetSpec> earliestReq = topicPartitions.stream()
+                    .collect(Collectors.toMap(tp -> tp, tp -> OffsetSpec.earliest()));
+            Map<TopicPartition, OffsetSpec> latestReq = topicPartitions.stream()
+                    .collect(Collectors.toMap(tp -> tp, tp -> OffsetSpec.latest()));
+
+            Map<TopicPartition, ListOffsetsResult.ListOffsetsResultInfo> earliest = adminClient.listOffsets(earliestReq)
+                    .all().get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            Map<TopicPartition, ListOffsetsResult.ListOffsetsResultInfo> latest = adminClient.listOffsets(latestReq)
+                    .all().get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+
+            if (earliest == null || latest == null) {
+                log.error("El broker devolvió mapas nulos al consultar límites de offsets para {}", topicPartitions);
+                throw new KafkaBrokerException("Error de comunicación con el clúster Kafka");
+            }
+            for (TopicPartition tp : topicPartitions) {
+                if (!earliest.containsKey(tp) || !latest.containsKey(tp)) {
+                    log.error("Faltan límites de offset para la partición {}", tp);
+                    throw new KafkaBrokerException("Error de comunicación con el clúster Kafka");
+                }
+            }
+            return new OffsetBounds(earliest, latest);
+        } catch (ExecutionException e) {
+            if (e.getCause() instanceof UnknownTopicOrPartitionException) {
+                throw new NoSuchElementException("Tópico o partición no encontrado al consultar límites");
+            }
+            log.error("Error de broker al consultar límites de offsets en Kafka: {}", e.getMessage(), e);
+            throw new KafkaBrokerException("Error de comunicación con el clúster Kafka", e);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            log.warn("Operación interrumpida al consultar límites de offsets");
+            throw new KafkaBrokerException("Error de comunicación con el clúster Kafka", e);
+        } catch (TimeoutException e) {
+            log.warn("Timeout al consultar límites de offsets en Kafka: {}", e.getMessage());
+            throw new KafkaTimeoutException("Tiempo de espera agotado al comunicarse con el clúster Kafka", e);
+        }
+    }
+
+    private List<PlannedPartitionReset> buildResetPlan(
+            List<TopicPartition> topicPartitions,
+            ConsumerGroupOffsetResetRequest request,
+            Map<TopicPartition, OffsetAndMetadata> committed,
+            OffsetBounds bounds) {
+        List<PlannedPartitionReset> plan = new ArrayList<>(topicPartitions.size());
+        for (TopicPartition tp : topicPartitions) {
+            OffsetAndMetadata committedMeta = committed.get(tp);
+            Long previousOffset = committedMeta != null ? committedMeta.offset() : null;
+            long earliestOffset = bounds.earliest().get(tp).offset();
+            long latestOffset = bounds.latest().get(tp).offset();
+            long targetOffset = switch (request.strategy()) {
+                case EARLIEST -> earliestOffset;
+                case LATEST -> latestOffset;
+                case OFFSET -> {
+                    long explicit = request.targetOffset();
+                    if (explicit < earliestOffset || explicit > latestOffset) {
+                        throw new IllegalArgumentException("targetOffset " + explicit + " fuera del rango ["
+                                + earliestOffset + ", " + latestOffset + "] para partición " + tp.partition());
+                    }
+                    yield explicit;
+                }
+            };
+            plan.add(new PlannedPartitionReset(tp, previousOffset, earliestOffset, latestOffset, targetOffset));
+        }
+        return plan;
+    }
+
+    private Map<TopicPartition, String> executeAlterOffsets(
+            String groupId, Map<TopicPartition, OffsetAndMetadata> offsetsToAlter) {
+        AlterConsumerGroupOffsetsResult alterResult = adminClient.alterConsumerGroupOffsets(groupId, offsetsToAlter);
+        Map<TopicPartition, String> errors = new LinkedHashMap<>();
+        int successCount = 0;
+        boolean sawConflict = false;
+        TimeoutException firstTimeout = null;
+
+        for (TopicPartition tp : offsetsToAlter.keySet()) {
+            try {
+                var partitionFuture = alterResult.partitionResult(tp);
+                if (partitionFuture != null) {
+                    partitionFuture.get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+                } else {
+                    alterResult.all().get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+                }
+                successCount++;
+            } catch (ExecutionException e) {
+                Throwable cause = e.getCause();
+                if (cause instanceof GroupNotEmptyException || cause instanceof RebalanceInProgressException) {
+                    sawConflict = true;
+                }
+                String msg = cause != null && cause.getMessage() != null ? cause.getMessage() : e.getMessage();
+                log.warn("Error de broker al alterar offset en {} para grupo '{}': {}", tp, groupId, msg);
+                errors.put(tp, "Error al alterar offset en el broker");
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                log.warn("Operación interrumpida al aplicar reset de offsets para grupo '{}'", groupId);
+                throw new KafkaBrokerException("Error de comunicación con el clúster Kafka", e);
+            } catch (TimeoutException e) {
+                if (firstTimeout == null) {
+                    firstTimeout = e;
+                }
+                log.warn("Timeout al confirmar alteración de offset en {} para grupo '{}': {}", tp, groupId, e.getMessage());
+                errors.put(tp, "Tiempo de espera agotado al confirmar alteración de offset");
+            }
+        }
+
+        if (successCount == 0) {
+            if (sawConflict) {
+                throw new IllegalStateException("El grupo '" + groupId
+                        + "' cambió de estado o inició rebalanceo durante la aplicación del reset");
+            }
+            if (firstTimeout != null) {
+                throw new KafkaTimeoutException("Tiempo de espera agotado al comunicarse con el clúster Kafka", firstTimeout);
+            }
+            log.error("No se pudo aplicar el reset de offsets en ninguna partición para '{}': {}", groupId, errors);
+            throw new KafkaBrokerException("Error de comunicación con el clúster Kafka");
+        }
+
+        return errors;
+    }
+
+    private record OffsetBounds(
+            Map<TopicPartition, ListOffsetsResult.ListOffsetsResultInfo> earliest,
+            Map<TopicPartition, ListOffsetsResult.ListOffsetsResultInfo> latest
+    ) {}
+
+    private record PlannedPartitionReset(
+            TopicPartition tp,
+            Long previousOffset,
+            long earliestOffset,
+            long latestOffset,
+            long targetOffset
+    ) {}
 
     private void validateConfigKeys(Map<String, String> configs) {
         for (Map.Entry<String, String> entry : configs.entrySet()) {

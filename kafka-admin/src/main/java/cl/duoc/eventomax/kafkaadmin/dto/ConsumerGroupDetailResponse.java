@@ -8,7 +8,7 @@ public record ConsumerGroupDetailResponse(
         String partitionAssignor,
         int coordinatorId,
         List<MemberInfoResponse> members,
-        long totalLag,
+        Long totalLag,
         List<PartitionOffsetResponse> partitionOffsets
 ) {
     public ConsumerGroupDetailResponse(
@@ -18,7 +18,7 @@ public record ConsumerGroupDetailResponse(
             int coordinatorId,
             List<MemberInfoResponse> members
     ) {
-        this(groupId, state, partitionAssignor, coordinatorId, members, 0L, List.of());
+        this(groupId, state, partitionAssignor, coordinatorId, members, null, List.of());
     }
 
     public record MemberInfoResponse(
@@ -31,9 +31,9 @@ public record ConsumerGroupDetailResponse(
     public record PartitionOffsetResponse(
             String topic,
             int partition,
-            long currentOffset,
-            long endOffset,
-            long lag
+            Long currentOffset,
+            Long endOffset,
+            Long lag
     ) {}
 }
 
