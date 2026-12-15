@@ -360,6 +360,8 @@ services:
       - RABBITMQ_ADMIN_PASSWORD
       - RABBITMQ_APP_USER
       - RABBITMQ_APP_PASSWORD
+      - RABBITMQ_DEMO_USER
+      - RABBITMQ_DEMO_PASSWORD
     entrypoint: ["/bin/sh", "/usr/local/bin/init-rabbitmq-users.sh"]
     networks:
       - internal
@@ -545,7 +547,7 @@ services:
       - EVENTOMAX_NOTIFY_EMAIL_PROVIDER=smtp
       - EVENTOMAX_NOTIFY_CREW_PROVIDER=database
       - EVENTOMAX_NOTIFY_QUOTE_PROVIDER=enterprise
-      - NOTIFY_DLQ_AUDIT_AUTO_CONSUME=false
+      - NOTIFY_DLQ_AUDIT_AUTO_CONSUME=${NOTIFY_DLQ_AUDIT_AUTO_CONSUME:-false}
       - SMTP_HOST
       - SMTP_PORT
       - SMTP_USERNAME
@@ -673,12 +675,11 @@ services:
       - KAFKA_CLUSTERS_0_NAME=eventomax-eft-cluster
       - KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS=kafka-1:29092,kafka-2:29093,kafka-3:29094
       - KAFKA_CLUSTERS_0_ZOOKEEPER=zookeeper-1:2181,zookeeper-2:2182,zookeeper-3:2183
-      - DYNAMIC_CONFIG_ENABLED=true
+      - KAFKA_CLUSTERS_0_READONLY=true
+      - DYNAMIC_CONFIG_ENABLED=false
       - SERVER_SERVLET_CONTEXT_PATH=/kafka-ui
       - SERVER_FORWARD_HEADERS_STRATEGY=FRAMEWORK
-      - AUTH_TYPE=LOGIN_FORM
-      - SPRING_SECURITY_USER_NAME
-      - SPRING_SECURITY_USER_PASSWORD
+      - AUTH_TYPE=DISABLED
       - JAVA_OPTS=-Xms96m -Xmx192m
     healthcheck:
       test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1:8080/kafka-ui/actuator/health || exit 1"]
