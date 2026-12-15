@@ -1,0 +1,74 @@
+{
+  "project": "eventomax-portable",
+  "owner": "Nachovn12",
+  "targetPlatform": "linux/amd64",
+  "repositories": [
+    {
+      "name": "infra-eventomax",
+      "sha": "c055ec901c277dc5a042edc6fcdab133cf5107a9",
+      "role": "orchestration-and-broker-admins"
+    },
+    {
+      "name": "frontend-eventomax",
+      "sha": "dbaba99be991c3062cbd8047c53c9ac4d5995e9f",
+      "role": "spa-portal"
+    },
+    {
+      "name": "ms-eventomax-bff",
+      "sha": "da6b8f33a8fc4beff0d15870776a0606c48c1201",
+      "role": "backend-for-frontend"
+    },
+    {
+      "name": "ms-eventomax-productions",
+      "sha": "1741fcbb8f3e6e88e6fa02c6164c184df08d7a84",
+      "role": "domain-productions"
+    },
+    {
+      "name": "ms-eventomax-catalog",
+      "sha": "f164ab903bc571494910aab127453d9c7baf1afe",
+      "role": "domain-catalog"
+    },
+    {
+      "name": "ms-eventomax-notify",
+      "sha": "307523fa348c32a8897179607690c5d5bcc0f391",
+      "role": "domain-notify"
+    },
+    {
+      "name": "ms-eventomax-report",
+      "sha": "00bcd0015ec250392190bda03ae12715d9b040b0",
+      "role": "domain-report"
+    },
+    {
+      "name": "ms-eventomax-audit",
+      "sha": "05e63b3f2425c82f24a7979ecdbcb9e8dc7d5aa6",
+      "role": "domain-audit"
+    }
+  ],
+  "images": {
+    "thirdParty": [
+      "postgres:16.16-alpine",
+      "confluentinc/cp-zookeeper:7.8.11",
+      "confluentinc/cp-kafka:7.8.11",
+      "provectuslabs/kafka-ui:v0.7.2",
+      "rabbitmq:4.3.6-management",
+      "nginx:1.27-alpine",
+      "axllent/mailpit:v1.35.1"
+    ],
+    "built": [
+      "eventomax/frontend:eft-portable",
+      "eventomax/ms-eventomax-bff:eft-portable",
+      "eventomax/ms-eventomax-productions:eft-portable",
+      "eventomax/ms-eventomax-catalog:eft-portable",
+      "eventomax/ms-eventomax-notify:eft-portable",
+      "eventomax/ms-eventomax-report:eft-portable",
+      "eventomax/ms-eventomax-audit:eft-portable",
+      "eventomax/kafka-admin:eft-portable",
+      "eventomax/rabbit-admin:eft-portable"
+    ]
+  },
+  "ports": {
+    "edgeProxy": 8888,
+    "mailpit": 8890,
+    "reservedFree": 8887
+  }
+}

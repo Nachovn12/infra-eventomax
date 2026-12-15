@@ -1,0 +1,840 @@
+# ==============================================================================
+# EventoMax EFT — Self-Contained OCI Artifact Compose (Zero Bind Mounts)
+# ==============================================================================
+# Target institutional one-command execution (Docker Desktop only; no Git/Java/
+# Node/PowerShell scripts required on the destination machine):
+#
+#   docker compose --env-file "$HOME\Downloads\.env.demo" \
+#     -p eventomax-eft \
+#     -f oci://docker.io/nachovn114/eventomax-eft:1.0.0 \
+#     up -d --wait --no-build
+#
+# Architecture & Security Guarantees:
+#   - 21 persistent services + 3 self-contained idempotent init jobs
+#   - ZERO bind mounts (all configs/scripts/synthetic seed baked into derived images)
+#   - ZERO secrets baked into published OCI YAML: runtime secrets use unvalued
+#     passthrough environment keys (marshaled as `null` at publish time and
+#     resolved exclusively from the local private `--env-file` at runtime)
+#   - Loopback ports ONLY: 127.0.0.1:8888 (Edge Proxy) & 127.0.0.1:8890 (Mailpit)
+#   - Port 8887 intentionally remains free
+#   - Real Microsoft Entra ID JWT validation + optional Microsoft Graph + Brevo/Mailpit
+# ==============================================================================
+
+services:
+  # ============================================================================
+  # WAVE 0 — PostgreSQL 16, ZooKeeper Ensemble (3 nodes), Mailpit
+  # ============================================================================
+  postgres:
+    image: postgres:16.16-alpine
+    mem_limit: 384m
+    restart: unless-stopped
+    command:
+      - "postgres"
+      - "-c"
+      - "shared_buffers=128MB"
+      - "-c"
+      - "max_connections=120"
+      - "-c"
+      - "work_mem=4MB"
+    environment:
+      - POSTGRES_DB
+      - POSTGRES_USER
+      - POSTGRES_PASSWORD
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+    networks:
+      internal:
+        aliases:
+          - postgres
+
+  zookeeper-1:
+    image: confluentinc/cp-zookeeper:7.8.11
+    hostname: zookeeper-1
+    mem_limit: 224m
+    restart: unless-stopped
+    environment:
+      - ZOOKEEPER_SERVER_ID=1
+      - ZOOKEEPER_CLIENT_PORT=2181
+      - ZOOKEEPER_TICK_TIME=2000
+      - ZOOKEEPER_INIT_LIMIT=5
+      - ZOOKEEPER_SYNC_LIMIT=2
+      - ZOOKEEPER_SERVERS=zookeeper-1:2888:3888;zookeeper-2:2888:3888;zookeeper-3:2888:3888
+      - KAFKA_HEAP_OPTS=-Xms64m -Xmx128m
+    volumes:
+      - zk1_data:/var/lib/zookeeper/data
+      - zk1_log:/var/lib/zookeeper/log
+    healthcheck:
+      test: ["CMD-SHELL", "echo srvr | nc localhost 2181 | grep -q 'Mode:'"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+    networks:
+      internal:
+        aliases:
+          - zookeeper-1
+
+  zookeeper-2:
+    image: confluentinc/cp-zookeeper:7.8.11
+    hostname: zookeeper-2
+    mem_limit: 224m
+    restart: unless-stopped
+    environment:
+      - ZOOKEEPER_SERVER_ID=2
+      - ZOOKEEPER_CLIENT_PORT=2182
+      - ZOOKEEPER_TICK_TIME=2000
+      - ZOOKEEPER_INIT_LIMIT=5
+      - ZOOKEEPER_SYNC_LIMIT=2
+      - ZOOKEEPER_SERVERS=zookeeper-1:2888:3888;zookeeper-2:2888:3888;zookeeper-3:2888:3888
+      - KAFKA_HEAP_OPTS=-Xms64m -Xmx128m
+    volumes:
+      - zk2_data:/var/lib/zookeeper/data
+      - zk2_log:/var/lib/zookeeper/log
+    healthcheck:
+      test: ["CMD-SHELL", "echo srvr | nc localhost 2182 | grep -q 'Mode:'"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+    networks:
+      internal:
+        aliases:
+          - zookeeper-2
+
+  zookeeper-3:
+    image: confluentinc/cp-zookeeper:7.8.11
+    hostname: zookeeper-3
+    mem_limit: 224m
+    restart: unless-stopped
+    environment:
+      - ZOOKEEPER_SERVER_ID=3
+      - ZOOKEEPER_CLIENT_PORT=2183
+      - ZOOKEEPER_TICK_TIME=2000
+      - ZOOKEEPER_INIT_LIMIT=5
+      - ZOOKEEPER_SYNC_LIMIT=2
+      - ZOOKEEPER_SERVERS=zookeeper-1:2888:3888;zookeeper-2:2888:3888;zookeeper-3:2888:3888
+      - KAFKA_HEAP_OPTS=-Xms64m -Xmx128m
+    volumes:
+      - zk3_data:/var/lib/zookeeper/data
+      - zk3_log:/var/lib/zookeeper/log
+    healthcheck:
+      test: ["CMD-SHELL", "echo srvr | nc localhost 2183 | grep -q 'Mode:'"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+    networks:
+      internal:
+        aliases:
+          - zookeeper-3
+
+  mailpit:
+    image: axllent/mailpit:v1.35.1
+    mem_limit: 128m
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8890:8025"
+    environment:
+      - MP_SMTP_BIND_ADDR=0.0.0.0:1025
+      - MP_UI_BIND_ADDR=0.0.0.0:8025
+      - MP_MAX_MESSAGES=500
+    healthcheck:
+      test: ["CMD", "/mailpit", "readyz"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    networks:
+      internal:
+        aliases:
+          - mailpit
+
+  # ============================================================================
+  # WAVE 1 — Kafka Brokers (3 nodes, RF=3, minISR=2), RabbitMQ Cluster (2 nodes)
+  # ============================================================================
+  kafka-1:
+    image: confluentinc/cp-kafka:7.8.11
+    hostname: kafka-1
+    mem_limit: 512m
+    restart: unless-stopped
+    depends_on:
+      zookeeper-1:
+        condition: service_healthy
+      zookeeper-2:
+        condition: service_healthy
+      zookeeper-3:
+        condition: service_healthy
+    environment:
+      - KAFKA_BROKER_ID=1
+      - KAFKA_ZOOKEEPER_CONNECT=zookeeper-1:2181,zookeeper-2:2182,zookeeper-3:2183
+      - KAFKA_LISTENER_SECURITY_PROTOCOL_MAP=INTERNAL:PLAINTEXT
+      - KAFKA_LISTENERS=INTERNAL://0.0.0.0:29092
+      - KAFKA_ADVERTISED_LISTENERS=INTERNAL://kafka-1:29092
+      - KAFKA_INTER_BROKER_LISTENER_NAME=INTERNAL
+      - KAFKA_DEFAULT_REPLICATION_FACTOR=3
+      - KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR=3
+      - KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR=3
+      - KAFKA_TRANSACTION_STATE_LOG_MIN_ISR=2
+      - KAFKA_MIN_INSYNC_REPLICAS=2
+      - KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS=0
+      - KAFKA_AUTO_CREATE_TOPICS_ENABLE=false
+      - KAFKA_HEAP_OPTS=-Xms192m -Xmx320m
+    volumes:
+      - kafka1_data:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD-SHELL", "kafka-topics --bootstrap-server kafka-1:29092 --list >/dev/null 2>&1"]
+      interval: 10s
+      timeout: 10s
+      retries: 15
+      start_period: 30s
+    networks:
+      internal:
+        aliases:
+          - kafka-1
+
+  kafka-2:
+    image: confluentinc/cp-kafka:7.8.11
+    hostname: kafka-2
+    mem_limit: 512m
+    restart: unless-stopped
+    depends_on:
+      zookeeper-1:
+        condition: service_healthy
+      zookeeper-2:
+        condition: service_healthy
+      zookeeper-3:
+        condition: service_healthy
+    environment:
+      - KAFKA_BROKER_ID=2
+      - KAFKA_ZOOKEEPER_CONNECT=zookeeper-1:2181,zookeeper-2:2182,zookeeper-3:2183
+      - KAFKA_LISTENER_SECURITY_PROTOCOL_MAP=INTERNAL:PLAINTEXT
+      - KAFKA_LISTENERS=INTERNAL://0.0.0.0:29093
+      - KAFKA_ADVERTISED_LISTENERS=INTERNAL://kafka-2:29093
+      - KAFKA_INTER_BROKER_LISTENER_NAME=INTERNAL
+      - KAFKA_DEFAULT_REPLICATION_FACTOR=3
+      - KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR=3
+      - KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR=3
+      - KAFKA_TRANSACTION_STATE_LOG_MIN_ISR=2
+      - KAFKA_MIN_INSYNC_REPLICAS=2
+      - KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS=0
+      - KAFKA_AUTO_CREATE_TOPICS_ENABLE=false
+      - KAFKA_HEAP_OPTS=-Xms192m -Xmx320m
+    volumes:
+      - kafka2_data:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD-SHELL", "kafka-topics --bootstrap-server kafka-2:29093 --list >/dev/null 2>&1"]
+      interval: 10s
+      timeout: 10s
+      retries: 15
+      start_period: 30s
+    networks:
+      internal:
+        aliases:
+          - kafka-2
+
+  kafka-3:
+    image: confluentinc/cp-kafka:7.8.11
+    hostname: kafka-3
+    mem_limit: 512m
+    restart: unless-stopped
+    depends_on:
+      zookeeper-1:
+        condition: service_healthy
+      zookeeper-2:
+        condition: service_healthy
+      zookeeper-3:
+        condition: service_healthy
+    environment:
+      - KAFKA_BROKER_ID=3
+      - KAFKA_ZOOKEEPER_CONNECT=zookeeper-1:2181,zookeeper-2:2182,zookeeper-3:2183
+      - KAFKA_LISTENER_SECURITY_PROTOCOL_MAP=INTERNAL:PLAINTEXT
+      - KAFKA_LISTENERS=INTERNAL://0.0.0.0:29094
+      - KAFKA_ADVERTISED_LISTENERS=INTERNAL://kafka-3:29094
+      - KAFKA_INTER_BROKER_LISTENER_NAME=INTERNAL
+      - KAFKA_DEFAULT_REPLICATION_FACTOR=3
+      - KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR=3
+      - KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR=3
+      - KAFKA_TRANSACTION_STATE_LOG_MIN_ISR=2
+      - KAFKA_MIN_INSYNC_REPLICAS=2
+      - KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS=0
+      - KAFKA_AUTO_CREATE_TOPICS_ENABLE=false
+      - KAFKA_HEAP_OPTS=-Xms192m -Xmx320m
+    volumes:
+      - kafka3_data:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD-SHELL", "kafka-topics --bootstrap-server kafka-3:29094 --list >/dev/null 2>&1"]
+      interval: 10s
+      timeout: 10s
+      retries: 15
+      start_period: 30s
+    networks:
+      internal:
+        aliases:
+          - kafka-3
+
+  rabbitmq-1:
+    image: ${OCI_REGISTRY_PREFIX:-docker.io/nachovn114}/eventomax-rabbitmq:${EVENTOMAX_TAG:-1.0.0}
+    hostname: rabbitmq-1
+    mem_limit: 448m
+    restart: unless-stopped
+    environment:
+      - RABBITMQ_NODENAME=rabbit@rabbitmq-1
+      - RABBITMQ_ERLANG_COOKIE
+    volumes:
+      - rabbitmq1_data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD-SHELL", "rabbitmq-diagnostics -q check_running && rabbitmq-diagnostics -q check_local_alarms && rabbitmq-diagnostics -q check_port_connectivity"]
+      interval: 15s
+      timeout: 10s
+      retries: 8
+      start_period: 30s
+    networks:
+      internal:
+        aliases:
+          - rabbitmq-1
+
+  rabbitmq-2:
+    image: ${OCI_REGISTRY_PREFIX:-docker.io/nachovn114}/eventomax-rabbitmq:${EVENTOMAX_TAG:-1.0.0}
+    hostname: rabbitmq-2
+    mem_limit: 448m
+    restart: unless-stopped
+    depends_on:
+      rabbitmq-1:
+        condition: service_started
+    environment:
+      - RABBITMQ_NODENAME=rabbit@rabbitmq-2
+      - RABBITMQ_ERLANG_COOKIE
+    volumes:
+      - rabbitmq2_data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD-SHELL", "rabbitmq-diagnostics -q check_running && rabbitmq-diagnostics -q check_local_alarms && rabbitmq-diagnostics -q check_port_connectivity"]
+      interval: 15s
+      timeout: 10s
+      retries: 8
+      start_period: 30s
+    networks:
+      internal:
+        aliases:
+          - rabbitmq-2
+
+  # ============================================================================
+  # WAVE 2 — Self-Contained Broker Provisioning (Kafka Topics & RabbitMQ Users)
+  # ============================================================================
+  kafka-init:
+    image: ${OCI_REGISTRY_PREFIX:-docker.io/nachovn114}/eventomax-kafka-init:${EVENTOMAX_TAG:-1.0.0}
+    mem_limit: 256m
+    restart: "no"
+    depends_on:
+      kafka-1:
+        condition: service_healthy
+      kafka-2:
+        condition: service_healthy
+      kafka-3:
+        condition: service_healthy
+    environment:
+      - KAFKA_BOOTSTRAP_SERVERS=kafka-1:29092,kafka-2:29093,kafka-3:29094
+      - KAFKA_REPLICATION_FACTOR=3
+    networks:
+      - internal
+
+  rabbitmq-init:
+    image: ${OCI_REGISTRY_PREFIX:-docker.io/nachovn114}/eventomax-rabbitmq:${EVENTOMAX_TAG:-1.0.0}
+    mem_limit: 192m
+    restart: "no"
+    depends_on:
+      rabbitmq-1:
+        condition: service_healthy
+      rabbitmq-2:
+        condition: service_healthy
+    environment:
+      - RABBITMQ_TARGET_NODE=rabbit@rabbitmq-1
+      - RABBITMQ_VHOST=/
+      - RABBITMQ_ERLANG_COOKIE
+      - RABBITMQ_ADMIN_USER
+      - RABBITMQ_ADMIN_PASSWORD
+      - RABBITMQ_APP_USER
+      - RABBITMQ_APP_PASSWORD
+    entrypoint: ["/bin/sh", "/usr/local/bin/init-rabbitmq-users.sh"]
+    networks:
+      - internal
+
+  # ============================================================================
+  # WAVE 3 — JVM Wave 1: Catalog + Broker Admin APIs
+  # ============================================================================
+  ms-eventomax-catalog:
+    image: ${OCI_REGISTRY_PREFIX:-docker.io/nachovn114}/eventomax-catalog:${EVENTOMAX_TAG:-1.0.0}
+    mem_limit: 384m
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      - DB_URL=jdbc:postgresql://postgres:5432/eventomax?currentSchema=catalog
+      - DB_USER
+      - DB_PASSWORD
+      - SPRING_DATASOURCE_HIKARI_SCHEMA=catalog
+      - SPRING_FLYWAY_DEFAULT_SCHEMA=catalog
+      - SPRING_FLYWAY_SCHEMAS=catalog
+      - SPRING_FLYWAY_CREATE_SCHEMAS=true
+      - SPRING_PROFILES_ACTIVE=prod
+      - JAVA_TOOL_OPTIONS=-XX:InitialRAMPercentage=20.0 -XX:MaxRAMPercentage=55.0 -XX:+UseSerialGC -XX:+ExitOnOutOfMemoryError
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "--silent", "http://127.0.0.1:8080/actuator/health"]
+      interval: 20s
+      timeout: 5s
+      retries: 6
+      start_period: 40s
+    networks:
+      internal:
+        aliases:
+          - ms-eventomax-catalog
+
+  kafka-admin:
+    image: ${OCI_REGISTRY_PREFIX:-docker.io/nachovn114}/eventomax-kafka-admin:${EVENTOMAX_TAG:-1.0.0}
+    mem_limit: 320m
+    restart: unless-stopped
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+    environment:
+      - SERVER_PORT=8088
+      - KAFKA_BOOTSTRAP_SERVERS=kafka-1:29092,kafka-2:29093,kafka-3:29094
+      - ENTRA_ISSUER_URI
+      - ENTRA_AUDIENCE
+      - KAFKA_ADMIN_PROTECTED_GROUPS=report-group,audit-group,audit-timeline-group
+      - KAFKA_ADMIN_RESET_ALLOWED_GROUP_PREFIXES=eft-demo-
+      - JAVA_TOOL_OPTIONS=-XX:InitialRAMPercentage=20.0 -XX:MaxRAMPercentage=50.0 -XX:+UseSerialGC -XX:+ExitOnOutOfMemoryError
+    healthcheck:
+      test: ["CMD-SHELL", "curl --fail --silent http://127.0.0.1:8088/actuator/health >/dev/null || exit 1"]
+      interval: 20s
+      timeout: 5s
+      retries: 6
+      start_period: 35s
+    networks:
+      internal:
+        aliases:
+          - eventomax-kafka-admin
+
+  rabbit-admin:
+    image: ${OCI_REGISTRY_PREFIX:-docker.io/nachovn114}/eventomax-rabbit-admin:${EVENTOMAX_TAG:-1.0.0}
+    mem_limit: 320m
+    restart: unless-stopped
+    depends_on:
+      rabbitmq-init:
+        condition: service_completed_successfully
+    environment:
+      - SERVER_PORT=8080
+      - SPRING_RABBITMQ_ADDRESSES=rabbitmq-1:5672,rabbitmq-2:5672
+      - RABBITMQ_HOST=rabbitmq-1
+      - RABBITMQ_PORT=5672
+      - RABBITMQ_VHOST=/
+      - RABBITMQ_USERNAME
+      - RABBITMQ_PASSWORD
+      - ENTRA_ISSUER_URI
+      - ENTRA_AUDIENCE
+      - JAVA_TOOL_OPTIONS=-XX:InitialRAMPercentage=20.0 -XX:MaxRAMPercentage=50.0 -XX:+UseSerialGC -XX:+ExitOnOutOfMemoryError
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "--silent", "http://127.0.0.1:8080/actuator/health"]
+      interval: 20s
+      timeout: 5s
+      retries: 6
+      start_period: 35s
+    networks:
+      internal:
+        aliases:
+          - ms-eventomax-rabbit-admin
+
+  # ============================================================================
+  # WAVE 4 — JVM Wave 2: Productions + Notify
+  # ============================================================================
+  ms-eventomax-productions:
+    image: ${OCI_REGISTRY_PREFIX:-docker.io/nachovn114}/eventomax-productions:${EVENTOMAX_TAG:-1.0.0}
+    mem_limit: 448m
+    restart: unless-stopped
+    depends_on:
+      ms-eventomax-catalog:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+      rabbitmq-init:
+        condition: service_completed_successfully
+    environment:
+      - DB_URL=jdbc:postgresql://postgres:5432/eventomax?currentSchema=productions
+      - DB_USER
+      - DB_PASSWORD
+      - SPRING_DATASOURCE_HIKARI_SCHEMA=productions
+      - SPRING_FLYWAY_DEFAULT_SCHEMA=productions
+      - SPRING_FLYWAY_SCHEMAS=productions
+      - SPRING_FLYWAY_CREATE_SCHEMAS=true
+      - CATALOG_BASE_URL=http://ms-eventomax-catalog:8080
+      - SPRING_RABBITMQ_ADDRESSES=rabbitmq-1:5672,rabbitmq-2:5672
+      - RABBITMQ_HOST=rabbitmq-1
+      - RABBITMQ_PORT=5672
+      - RABBITMQ_VHOST=/
+      - RABBITMQ_USERNAME
+      - RABBITMQ_PASSWORD
+      - ENTRA_ISSUER_URI
+      - ENTRA_AUDIENCE
+      - KAFKA_BOOTSTRAP_SERVERS=kafka-1:29092,kafka-2:29093,kafka-3:29094
+      - KAFKA_TOPIC_PRODUCTIONS=productions.events
+      - KAFKA_OUTBOX_RELAY_ENABLED
+      - EVENTOMAX_DEFAULT_RECIPIENT_EMAIL=
+      - EVENTOMAX_GRAPH_ENABLED
+      - EVENTOMAX_GRAPH_TENANT_ID
+      - EVENTOMAX_GRAPH_CLIENT_ID
+      - EVENTOMAX_GRAPH_CLIENT_SECRET
+      - EVENTOMAX_GRAPH_SERVICE_PRINCIPAL_ID
+      - EVENTOMAX_GRAPH_ORGANIZER_ROLE_ID
+      - SPRING_PROFILES_ACTIVE=prod
+      - JAVA_TOOL_OPTIONS=-XX:InitialRAMPercentage=20.0 -XX:MaxRAMPercentage=55.0 -XX:+UseSerialGC -XX:+ExitOnOutOfMemoryError
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "--silent", "http://127.0.0.1:8080/actuator/health"]
+      interval: 20s
+      timeout: 5s
+      retries: 6
+      start_period: 45s
+    networks:
+      internal:
+        aliases:
+          - ms-eventomax-productions
+
+  ms-eventomax-notify:
+    image: ${OCI_REGISTRY_PREFIX:-docker.io/nachovn114}/eventomax-notify:${EVENTOMAX_TAG:-1.0.0}
+    mem_limit: 448m
+    restart: unless-stopped
+    depends_on:
+      ms-eventomax-catalog:
+        condition: service_healthy
+      mailpit:
+        condition: service_healthy
+      rabbitmq-init:
+        condition: service_completed_successfully
+    environment:
+      - SERVER_PORT=8080
+      - DB_URL=jdbc:postgresql://postgres:5432/eventomax?currentSchema=notify
+      - DB_USER
+      - DB_PASSWORD
+      - FLYWAY_ENABLED=true
+      - SPRING_FLYWAY_DEFAULT_SCHEMA=notify
+      - SPRING_FLYWAY_SCHEMAS=notify
+      - SPRING_FLYWAY_CREATE_SCHEMAS=true
+      - SPRING_JPA_PROPERTIES_HIBERNATE_DEFAULT_SCHEMA=notify
+      - SPRING_RABBITMQ_ADDRESSES=rabbitmq-1:5672,rabbitmq-2:5672
+      - RABBITMQ_HOST=rabbitmq-1
+      - RABBITMQ_PORT=5672
+      - RABBITMQ_VHOST=/
+      - RABBITMQ_USERNAME
+      - RABBITMQ_PASSWORD
+      - SPRING_RABBITMQ_LISTENER_SIMPLE_AUTO_STARTUP
+      - CATALOG_BASE_URL=http://ms-eventomax-catalog:8080
+      - NOTIFY_CLOSURE_ENABLED=true
+      - NOTIFY_CLOSURE_WORKER_ENABLED
+      - NOTIFY_CLOSURE_GENERATION_ENABLED
+      - NOTIFY_CLOSURE_DISPATCH_ENABLED
+      - NOTIFY_CLOSURE_AUTHORIZED_PRODUCTIONS
+      - NOTIFY_CLOSURE_LEASE=2m
+      - NOTIFY_CLOSURE_DOCUMENT_WAIT=15m
+      - NOTIFY_CLOSURE_MAX_ATTEMPTS=5
+      - NOTIFY_CLOSURE_MAX_PDF_BYTES=10000000
+      - EVENTOMAX_NOTIFY_EMAIL_PROVIDER=smtp
+      - EVENTOMAX_NOTIFY_CREW_PROVIDER=database
+      - EVENTOMAX_NOTIFY_QUOTE_PROVIDER=enterprise
+      - NOTIFY_DLQ_AUDIT_AUTO_CONSUME=false
+      - SMTP_HOST
+      - SMTP_PORT
+      - SMTP_USERNAME
+      - SMTP_PASSWORD
+      - SMTP_AUTH
+      - SMTP_STARTTLS
+      - SMTP_STARTTLS_REQUIRED
+      - SMTP_TIMEOUT_MS
+      - NOTIFY_MAIL_FROM
+      - NOTIFY_MAIL_FROM_NAME
+      - NOTIFY_MAIL_ALLOWED_RECIPIENTS
+      - NOTIFY_PORTAL_URL=http://localhost:8888/productions
+      - NOTIFY_PORTAL_E2E_APPROVED=false
+      - STORAGE_PROVIDER=local
+      - NOTIFY_QUOTE_OUTPUT_DIR=/data/quotes
+      - STORAGE_LOCAL_BASE_DIR=/data/quotes
+      - NOTIFY_RETRY_MAX_ATTEMPTS=3
+      - NOTIFY_RETRY_INITIAL_INTERVAL_MS=500
+      - JAVA_TOOL_OPTIONS=-XX:InitialRAMPercentage=20.0 -XX:MaxRAMPercentage=55.0 -XX:+UseSerialGC -XX:+ExitOnOutOfMemoryError
+    volumes:
+      - notify_quotes_data:/data/quotes
+    healthcheck:
+      test: ["CMD-SHELL", "curl --fail --silent http://127.0.0.1:8080/actuator/health >/dev/null || exit 1"]
+      interval: 20s
+      timeout: 5s
+      retries: 6
+      start_period: 45s
+    networks:
+      internal:
+        aliases:
+          - ms-eventomax-notify
+
+  # ============================================================================
+  # WAVE 5 — JVM Wave 3: Report + Audit + Kafka UI
+  # ============================================================================
+  ms-eventomax-report:
+    image: ${OCI_REGISTRY_PREFIX:-docker.io/nachovn114}/eventomax-report:${EVENTOMAX_TAG:-1.0.0}
+    mem_limit: 448m
+    restart: unless-stopped
+    depends_on:
+      ms-eventomax-productions:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+    environment:
+      - DB_URL=jdbc:postgresql://postgres:5432/eventomax?currentSchema=report
+      - DB_USER
+      - DB_PASSWORD
+      - SPRING_DATASOURCE_HIKARI_SCHEMA=report
+      - SPRING_FLYWAY_DEFAULT_SCHEMA=report
+      - SPRING_FLYWAY_SCHEMAS=report
+      - SPRING_FLYWAY_CREATE_SCHEMAS=true
+      - KAFKA_BOOTSTRAP_SERVERS=kafka-1:29092,kafka-2:29093,kafka-3:29094
+      - KAFKA_CONSUMER_GROUP=report-group
+      - KAFKA_CONSUMER_AUTO_STARTUP=true
+      - REPORT_KAFKA_CONCURRENCY=3
+      - KAFKA_TOPIC_PRODUCTION_EVENTS=productions.events
+      - KAFKA_TOPIC_REPORT_DLT=productions.events.report.DLT
+      - ENTRA_ISSUER_URI
+      - ENTRA_AUDIENCE
+      - SPRING_PROFILES_ACTIVE=prod
+      - JAVA_TOOL_OPTIONS=-XX:InitialRAMPercentage=20.0 -XX:MaxRAMPercentage=55.0 -XX:+UseSerialGC -XX:+ExitOnOutOfMemoryError
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "--silent", "http://127.0.0.1:8080/actuator/health"]
+      interval: 20s
+      timeout: 5s
+      retries: 6
+      start_period: 40s
+    networks:
+      internal:
+        aliases:
+          - ms-eventomax-report
+
+  ms-eventomax-audit:
+    image: ${OCI_REGISTRY_PREFIX:-docker.io/nachovn114}/eventomax-audit:${EVENTOMAX_TAG:-1.0.0}
+    mem_limit: 448m
+    restart: unless-stopped
+    depends_on:
+      ms-eventomax-productions:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+    environment:
+      - DB_URL=jdbc:postgresql://postgres:5432/eventomax?currentSchema=audit
+      - DB_USER
+      - DB_PASSWORD
+      - SPRING_DATASOURCE_HIKARI_SCHEMA=audit
+      - SPRING_FLYWAY_DEFAULT_SCHEMA=audit
+      - SPRING_FLYWAY_SCHEMAS=audit
+      - SPRING_FLYWAY_CREATE_SCHEMAS=true
+      - KAFKA_BOOTSTRAP_SERVERS=kafka-1:29092,kafka-2:29093,kafka-3:29094
+      - AUDIT_KAFKA_ENABLED=true
+      - AUDIT_KAFKA_CONCURRENCY=3
+      - AUDIT_TIMELINE_KAFKA_CONCURRENCY=3
+      - AUDIT_RETRY_KAFKA_CONCURRENCY=1
+      - ENTRA_ISSUER_URI
+      - ENTRA_AUDIENCE
+      - EVENTOMAX_GRAPH_ENABLED
+      - EVENTOMAX_GRAPH_TENANT_ID
+      - EVENTOMAX_GRAPH_CLIENT_ID
+      - EVENTOMAX_GRAPH_CLIENT_SECRET
+      - SPRING_PROFILES_ACTIVE=prod
+      - JAVA_TOOL_OPTIONS=-XX:InitialRAMPercentage=20.0 -XX:MaxRAMPercentage=55.0 -XX:+UseSerialGC -XX:+ExitOnOutOfMemoryError
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "--silent", "http://127.0.0.1:8080/actuator/health"]
+      interval: 20s
+      timeout: 5s
+      retries: 6
+      start_period: 40s
+    networks:
+      internal:
+        aliases:
+          - ms-eventomax-audit
+
+  kafka-ui:
+    image: provectuslabs/kafka-ui:v0.7.2
+    mem_limit: 384m
+    restart: unless-stopped
+    depends_on:
+      kafka-admin:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+    environment:
+      - KAFKA_CLUSTERS_0_NAME=eventomax-eft-cluster
+      - KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS=kafka-1:29092,kafka-2:29093,kafka-3:29094
+      - KAFKA_CLUSTERS_0_ZOOKEEPER=zookeeper-1:2181,zookeeper-2:2182,zookeeper-3:2183
+      - DYNAMIC_CONFIG_ENABLED=true
+      - SERVER_SERVLET_CONTEXT_PATH=/kafka-ui
+      - SERVER_FORWARD_HEADERS_STRATEGY=FRAMEWORK
+      - AUTH_TYPE=LOGIN_FORM
+      - SPRING_SECURITY_USER_NAME
+      - SPRING_SECURITY_USER_PASSWORD
+      - JAVA_OPTS=-Xms96m -Xmx192m
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1:8080/kafka-ui/actuator/health || exit 1"]
+      interval: 20s
+      timeout: 5s
+      retries: 6
+      start_period: 40s
+    networks:
+      internal:
+        aliases:
+          - eventomax-kafka-ui
+
+  # ============================================================================
+  # WAVE 5.5 — Idempotent Post-Flyway Synthetic Baseline Seeder (One-Shot)
+  # ============================================================================
+  db-seed:
+    image: ${OCI_REGISTRY_PREFIX:-docker.io/nachovn114}/eventomax-db-seed:${EVENTOMAX_TAG:-1.0.0}
+    mem_limit: 192m
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      ms-eventomax-catalog:
+        condition: service_healthy
+      ms-eventomax-productions:
+        condition: service_healthy
+      ms-eventomax-notify:
+        condition: service_healthy
+      ms-eventomax-report:
+        condition: service_healthy
+      ms-eventomax-audit:
+        condition: service_healthy
+    environment:
+      - PGHOST=postgres
+      - PGPORT=5432
+      - POSTGRES_DB
+      - POSTGRES_USER
+      - POSTGRES_PASSWORD
+    networks:
+      - internal
+
+  # ============================================================================
+  # WAVE 6 — JVM Wave 4 (BFF), Frontend SPA (Nginx), Edge Proxy (127.0.0.1:8888)
+  # ============================================================================
+  ms-eventomax-bff:
+    image: ${OCI_REGISTRY_PREFIX:-docker.io/nachovn114}/eventomax-bff:${EVENTOMAX_TAG:-1.0.0}
+    mem_limit: 448m
+    restart: unless-stopped
+    depends_on:
+      ms-eventomax-productions:
+        condition: service_healthy
+      ms-eventomax-catalog:
+        condition: service_healthy
+      ms-eventomax-notify:
+        condition: service_healthy
+      ms-eventomax-report:
+        condition: service_healthy
+      ms-eventomax-audit:
+        condition: service_healthy
+      kafka-admin:
+        condition: service_healthy
+      rabbit-admin:
+        condition: service_healthy
+      db-seed:
+        condition: service_completed_successfully
+    environment:
+      - ENTRA_ISSUER_URI
+      - ENTRA_AUDIENCE
+      - PRODUCTIONS_BASE_URL=http://ms-eventomax-productions:8080
+      - CATALOG_BASE_URL=http://ms-eventomax-catalog:8080
+      - REPORT_BASE_URL=http://ms-eventomax-report:8080
+      - AUDIT_BASE_URL=http://ms-eventomax-audit:8080
+      - NOTIFY_BASE_URL=http://ms-eventomax-notify:8080
+      - RABBIT_ADMIN_BASE_URL=http://ms-eventomax-rabbit-admin:8080
+      - KAFKA_ADMIN_BASE_URL=http://eventomax-kafka-admin:8088
+      - DOWNSTREAM_CONNECT_TIMEOUT=3s
+      - DOWNSTREAM_READ_TIMEOUT=10s
+      - SPRING_PROFILES_ACTIVE=prod
+      - JAVA_TOOL_OPTIONS=-XX:InitialRAMPercentage=20.0 -XX:MaxRAMPercentage=55.0 -XX:+UseSerialGC -XX:+ExitOnOutOfMemoryError
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "--silent", "http://127.0.0.1:8080/actuator/health"]
+      interval: 20s
+      timeout: 5s
+      retries: 6
+      start_period: 40s
+    networks:
+      internal:
+        aliases:
+          - ms-eventomax-bff
+
+  frontend:
+    image: ${OCI_REGISTRY_PREFIX:-docker.io/nachovn114}/eventomax-frontend:${EVENTOMAX_TAG:-1.0.0}
+    mem_limit: 128m
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:80/index.html || exit 1"]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    networks:
+      internal:
+        aliases:
+          - eventomax-frontend
+
+  edge-proxy:
+    image: ${OCI_REGISTRY_PREFIX:-docker.io/nachovn114}/eventomax-edge-proxy:${EVENTOMAX_TAG:-1.0.0}
+    mem_limit: 128m
+    restart: unless-stopped
+    depends_on:
+      ms-eventomax-bff:
+        condition: service_healthy
+      frontend:
+        condition: service_healthy
+      kafka-ui:
+        condition: service_healthy
+      rabbitmq-1:
+        condition: service_healthy
+      rabbitmq-init:
+        condition: service_completed_successfully
+      db-seed:
+        condition: service_completed_successfully
+    ports:
+      - "127.0.0.1:8888:80"
+    environment:
+      - BFF_UPSTREAM=ms-eventomax-bff:8080
+      - FRONTEND_UPSTREAM=eventomax-frontend:80
+      - KAFKA_UI_UPSTREAM=eventomax-kafka-ui:8080
+      - RABBITMQ_MGMT_UPSTREAM=rabbitmq-1:15672
+      - NGINX_ENVSUBST_FILTER=^(BFF_UPSTREAM|FRONTEND_UPSTREAM|KAFKA_UI_UPSTREAM|RABBITMQ_MGMT_UPSTREAM)$
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1/healthz >/dev/null 2>&1 || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+    networks:
+      internal:
+        aliases:
+          - eventomax-edge-proxy
+
+volumes:
+  pg_data:
+  zk1_data:
+  zk1_log:
+  zk2_data:
+  zk2_log:
+  zk3_data:
+  zk3_log:
+  kafka1_data:
+  kafka2_data:
+  kafka3_data:
+  rabbitmq1_data:
+  rabbitmq2_data:
+  notify_quotes_data:
+
+networks:
+  internal:
+    driver: bridge
