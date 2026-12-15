@@ -3,6 +3,7 @@ set -eu
 
 # Idempotent RabbitMQ 2-node cluster verification and user provisioning.
 # Runs against rabbit@rabbitmq-1 over Erlang distribution using the shared cookie.
+# Supports optional local read-only monitoring account (RABBITMQ_DEMO_USER/PASSWORD).
 # Never logs passwords or Erlang cookies.
 
 reject_placeholder() {
@@ -60,6 +61,9 @@ ensure_user() {
   user="$1"
   pass="$2"
   tags="$3"
+  perm_conf="$4"
+  perm_write="$5"
+  perm_read="$6"
 
   if rabbitmqctl -n "$TARGET_NODE" list_users --silent | awk '{print $1}' | grep -Fxq "$user"; then
     if ! rabbitmqctl -n "$TARGET_NODE" authenticate_user "$user" "$pass" >/dev/null 2>&1; then
@@ -79,11 +83,22 @@ ensure_user() {
     rabbitmqctl -n "$TARGET_NODE" set_user_tags "$user" >/dev/null
   fi
 
-  rabbitmqctl -n "$TARGET_NODE" set_permissions -p "$VHOST" "$user" ".*" ".*" ".*" >/dev/null
+  rabbitmqctl -n "$TARGET_NODE" set_permissions -p "$VHOST" "$user" "$perm_conf" "$perm_write" "$perm_read" >/dev/null
 }
 
-ensure_user "$RABBITMQ_ADMIN_USER" "$RABBITMQ_ADMIN_PASSWORD" "administrator"
-ensure_user "$RABBITMQ_APP_USER" "$RABBITMQ_APP_PASSWORD" ""
+# Internal operational & admin accounts (unchanged privileges).
+ensure_user "$RABBITMQ_ADMIN_USER" "$RABBITMQ_ADMIN_PASSWORD" "administrator" ".*" ".*" ".*"
+ensure_user "$RABBITMQ_APP_USER" "$RABBITMQ_APP_PASSWORD" "" ".*" ".*" ".*"
+
+# Optional local academic read-only monitoring account (e.g., eventomax/eventomax).
+if [ -n "${RABBITMQ_DEMO_USER:-}" ] && [ -n "${RABBITMQ_DEMO_PASSWORD:-}" ]; then
+  if [ "$RABBITMQ_DEMO_USER" = "$RABBITMQ_ADMIN_USER" ] || [ "$RABBITMQ_DEMO_USER" = "$RABBITMQ_APP_USER" ]; then
+    echo "[rabbitmq-init] ERROR: RABBITMQ_DEMO_USER must be distinct from internal admin/app users." >&2
+    exit 1
+  fi
+  ensure_user "$RABBITMQ_DEMO_USER" "$RABBITMQ_DEMO_PASSWORD" "monitoring" "" "" ""
+  echo "[rabbitmq-init] Provisioned local monitoring user '${RABBITMQ_DEMO_USER}' (tag=monitoring, read-only vhost '${VHOST}')."
+fi
 
 # Remove default guest account if present.
 if rabbitmqctl -n "$TARGET_NODE" list_users --silent | awk '{print $1}' | grep -Fxq "guest"; then
