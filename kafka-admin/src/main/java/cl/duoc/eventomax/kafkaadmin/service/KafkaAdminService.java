@@ -395,9 +395,12 @@ public class KafkaAdminService {
                     .toList();
 
             List<ConsumerGroupDetailResponse.PartitionOffsetResponse> partitionOffsets = fetchPartitionOffsets(groupId, desc);
-            long totalLag = partitionOffsets.stream()
-                    .mapToLong(ConsumerGroupDetailResponse.PartitionOffsetResponse::lag)
-                    .sum();
+            Long totalLag = (!partitionOffsets.isEmpty()
+                    && partitionOffsets.stream().allMatch(po -> po.lag() != null))
+                    ? partitionOffsets.stream()
+                            .mapToLong(ConsumerGroupDetailResponse.PartitionOffsetResponse::lag)
+                            .sum()
+                    : null;
 
             return new ConsumerGroupDetailResponse(
                     desc.groupId(),
@@ -482,9 +485,11 @@ public class KafkaAdminService {
                 .map(tp -> {
                     OffsetAndMetadata committedMeta = finalCommitted.get(tp);
                     ListOffsetsResult.ListOffsetsResultInfo endInfo = endOffsets.get(tp);
-                    long endOffset = endInfo != null ? endInfo.offset() : 0L;
-                    long currentOffset = committedMeta != null ? committedMeta.offset() : endOffset;
-                    long lag = Math.max(0L, endOffset - currentOffset);
+                    Long endOffset = endInfo != null ? endInfo.offset() : null;
+                    Long currentOffset = committedMeta != null ? committedMeta.offset() : null;
+                    Long lag = (currentOffset != null && endOffset != null)
+                            ? Math.max(0L, endOffset - currentOffset)
+                            : null;
                     return new ConsumerGroupDetailResponse.PartitionOffsetResponse(
                             tp.topic(), tp.partition(), currentOffset, endOffset, lag
                     );

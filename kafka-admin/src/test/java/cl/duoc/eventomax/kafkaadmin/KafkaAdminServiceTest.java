@@ -130,6 +130,85 @@ class KafkaAdminServiceTest {
     }
 
     @Test
+    void getConsumerGroupReturnsNullLagWhenNoOffsetsAreCommitted() {
+        var tp0 = new TopicPartition("productions.events", 0);
+        var member = new MemberDescription(
+                "member-1", "client-1", "/127.0.0.1",
+                new MemberAssignment(Set.of(tp0)));
+        var desc = new ConsumerGroupDescription(
+                "audit-group-audit-retry",
+                false,
+                List.of(member),
+                "range",
+                ConsumerGroupState.STABLE,
+                new Node(1, "kafka-1", 29092)
+        );
+        var describeResult = mock(DescribeConsumerGroupsResult.class);
+        when(describeResult.all()).thenReturn(KafkaFuture.completedFuture(Map.of("audit-group-audit-retry", desc)));
+        when(adminClient.describeConsumerGroups(Collections.singletonList("audit-group-audit-retry")))
+                .thenReturn(describeResult);
+
+        var offsetsResult = mock(ListConsumerGroupOffsetsResult.class);
+        when(offsetsResult.partitionsToOffsetAndMetadata()).thenReturn(KafkaFuture.completedFuture(Map.of()));
+        when(adminClient.listConsumerGroupOffsets("audit-group-audit-retry")).thenReturn(offsetsResult);
+
+        var listOffsetsResult = mock(ListOffsetsResult.class);
+        when(listOffsetsResult.all()).thenReturn(KafkaFuture.completedFuture(Map.of(
+                tp0, new ListOffsetsResult.ListOffsetsResultInfo(14L, 0L, Optional.empty())
+        )));
+        when(adminClient.listOffsets(anyMap())).thenReturn(listOffsetsResult);
+
+        ConsumerGroupDetailResponse detail = service.getConsumerGroup("audit-group-audit-retry");
+
+        assertNull(detail.totalLag());
+        assertEquals(1, detail.partitionOffsets().size());
+        assertNull(detail.partitionOffsets().get(0).currentOffset());
+        assertEquals(14L, detail.partitionOffsets().get(0).endOffset());
+        assertNull(detail.partitionOffsets().get(0).lag());
+    }
+
+    @Test
+    void getConsumerGroupReturnsNullTotalLagWhenPartitionsMixCommittedAndUncommitted() {
+        var tp0 = new TopicPartition("productions.events", 0);
+        var tp1 = new TopicPartition("productions.events", 1);
+        var member = new MemberDescription(
+                "member-1", "client-1", "/127.0.0.1",
+                new MemberAssignment(Set.of(tp0, tp1)));
+        var desc = new ConsumerGroupDescription(
+                "eft-demo-mixed",
+                false,
+                List.of(member),
+                "range",
+                ConsumerGroupState.STABLE,
+                new Node(1, "kafka-1", 29092)
+        );
+        var describeResult = mock(DescribeConsumerGroupsResult.class);
+        when(describeResult.all()).thenReturn(KafkaFuture.completedFuture(Map.of("eft-demo-mixed", desc)));
+        when(adminClient.describeConsumerGroups(Collections.singletonList("eft-demo-mixed")))
+                .thenReturn(describeResult);
+
+        var offsetsResult = mock(ListConsumerGroupOffsetsResult.class);
+        when(offsetsResult.partitionsToOffsetAndMetadata()).thenReturn(KafkaFuture.completedFuture(Map.of(
+                tp0, new OffsetAndMetadata(10L)
+        )));
+        when(adminClient.listConsumerGroupOffsets("eft-demo-mixed")).thenReturn(offsetsResult);
+
+        var listOffsetsResult = mock(ListOffsetsResult.class);
+        when(listOffsetsResult.all()).thenReturn(KafkaFuture.completedFuture(Map.of(
+                tp0, new ListOffsetsResult.ListOffsetsResultInfo(10L, 0L, Optional.empty()),
+                tp1, new ListOffsetsResult.ListOffsetsResultInfo(5L, 0L, Optional.empty())
+        )));
+        when(adminClient.listOffsets(anyMap())).thenReturn(listOffsetsResult);
+
+        ConsumerGroupDetailResponse detail = service.getConsumerGroup("eft-demo-mixed");
+
+        assertNull(detail.totalLag());
+        assertEquals(0L, detail.partitionOffsets().get(0).lag());
+        assertNull(detail.partitionOffsets().get(1).currentOffset());
+        assertNull(detail.partitionOffsets().get(1).lag());
+    }
+
+    @Test
     void updateTopicConfigsWithAllowedKeysSucceeds() {
         AlterConfigsResult mockResult = mock(AlterConfigsResult.class);
         when(mockResult.all()).thenReturn(KafkaFuture.completedFuture(null));

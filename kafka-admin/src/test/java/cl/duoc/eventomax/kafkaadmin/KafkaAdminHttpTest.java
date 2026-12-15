@@ -235,6 +235,25 @@ class KafkaAdminHttpTest {
     }
 
     @Test
+    void adminGetConsumerGroupDetailPreservesNullLagWhenUncommitted() throws Exception {
+        when(kafkaAdminService.getConsumerGroup("audit-group-audit-retry")).thenReturn(
+                new ConsumerGroupDetailResponse("audit-group-audit-retry", "STABLE", "range", 1, List.of(
+                        new ConsumerGroupDetailResponse.MemberInfoResponse("member-1", "client-1", "/127.0.0.1", List.of("productions.events-0"))
+                ), null, List.of(
+                        new ConsumerGroupDetailResponse.PartitionOffsetResponse("productions.events", 0, null, 15L, null)
+                ))
+        );
+
+        mvc.perform(get(BASE + "/consumer-groups/audit-group-audit-retry")
+                .header("Authorization", "Bearer test-token"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.totalLag").value(org.hamcrest.Matchers.nullValue()))
+                .andExpect(jsonPath("$.partitionOffsets[0].currentOffset").value(org.hamcrest.Matchers.nullValue()))
+                .andExpect(jsonPath("$.partitionOffsets[0].endOffset").value(15))
+                .andExpect(jsonPath("$.partitionOffsets[0].lag").value(org.hamcrest.Matchers.nullValue()));
+    }
+
+    @Test
     void invalidTopicNameIs400() throws Exception {
         String invalidPayload = """
                 {
