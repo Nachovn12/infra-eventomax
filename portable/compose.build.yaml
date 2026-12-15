@@ -1,0 +1,64 @@
+# ==============================================================================
+# EventoMax EFT — Modality A Build Override (from sibling GitHub clones at fixed SHAs)
+# ==============================================================================
+# Usage (from infra-eventomax/portable/):
+#   docker compose -f compose.yaml -f compose.build.yaml build
+# Requires all 8 repositories cloned under ${SRC_ROOT:-../..}.
+# ==============================================================================
+
+services:
+  frontend:
+    build:
+      context: ${SRC_ROOT:-../..}/frontend-eventomax
+      dockerfile: Dockerfile
+      args:
+        ANGULAR_CONFIGURATION: portable
+    pull_policy: build
+
+  ms-eventomax-bff:
+    build:
+      context: ${SRC_ROOT:-../..}/ms-eventomax-bff
+      dockerfile: Dockerfile
+    pull_policy: build
+
+  ms-eventomax-productions:
+    build:
+      context: ${SRC_ROOT:-../..}/ms-eventomax-productions
+      dockerfile: Dockerfile
+    pull_policy: build
+
+  ms-eventomax-catalog:
+    build:
+      context: ${SRC_ROOT:-../..}/ms-eventomax-catalog
+      dockerfile: Dockerfile
+    pull_policy: build
+
+  ms-eventomax-notify:
+    build:
+      context: ${SRC_ROOT:-../..}/ms-eventomax-notify
+      dockerfile: Dockerfile
+    pull_policy: build
+
+  ms-eventomax-report:
+    build:
+      context: ${SRC_ROOT:-../..}/ms-eventomax-report
+      dockerfile: Dockerfile
+    pull_policy: build
+
+  ms-eventomax-audit:
+    build:
+      context: ${SRC_ROOT:-../..}/ms-eventomax-audit
+      dockerfile: Dockerfile
+    pull_policy: build
+
+  kafka-admin:
+    build:
+      context: ../kafka-admin
+      dockerfile: Dockerfile
+    pull_policy: build
+
+  rabbit-admin:
+    build:
+      context: ../rabbit-admin
+      dockerfile: Dockerfile
+    pull_policy: build

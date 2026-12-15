@@ -1,0 +1,11 @@
+# Default-deny Docker build context for infra-eventomax derived OCI images.
+# Guarantees .env, .env.demo, backups, graph.json, smtp.json, keys, and .git
+# can NEVER enter any Docker build context or image layer.
+*
+!proxy/nginx.conf.template
+!portable/config/rabbitmq.portable.conf
+!mq/definitions.json
+!portable/scripts/init-rabbitmq-users.sh
+!kafka/init-topics.sh
+!portable/oci/docker/db-seed/seed-entrypoint.sh
+!portable/oci/docker/db-seed/seed-synthetic.sql
