@@ -17,6 +17,12 @@ services:
       ENTRA_AUDIENCE: "${ENTRA_AUDIENCE:?ENTRA_AUDIENCE is required}"
       KAFKA_ADMIN_PROTECTED_GROUPS: "${KAFKA_ADMIN_PROTECTED_GROUPS:-}"
       KAFKA_ADMIN_RESET_ALLOWED_GROUP_PREFIXES: "${KAFKA_ADMIN_RESET_ALLOWED_GROUP_PREFIXES:-eft-demo-}"
+    healthcheck:
+      test: ["CMD-SHELL", "curl --fail --silent http://127.0.0.1:8088/actuator/health >/dev/null || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
     networks:
       - eventomax-net
 
