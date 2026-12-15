@@ -1,3 +1,4 @@
+
 name: Infra & Rabbit Admin CI
 
 on:
@@ -59,7 +60,7 @@ jobs:
 
       - name: Run verification test suite
         working-directory: kafka-admin
-        run: ./mvnw -B -ntp verify
+        run: bash mvnw -B -ntp verify
 
       - name: Build Docker container
         working-directory: kafka-admin
