@@ -15,6 +15,9 @@ spring:
 eventomax:
   security:
     audience: ${ENTRA_AUDIENCE:api://eventomax}
+  kafka-admin:
+    protected-groups: ${KAFKA_ADMIN_PROTECTED_GROUPS:}
+    reset-allowed-group-prefixes: ${KAFKA_ADMIN_RESET_ALLOWED_GROUP_PREFIXES:eft-demo-}
 
 server:
   port: ${SERVER_PORT:8088}
